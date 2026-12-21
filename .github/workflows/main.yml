@@ -1,4 +1,4 @@
-name: Build EchoEar v45
+name: Build EchoEar v46 + Hub
 
 on:
   workflow_dispatch:
@@ -3233,10 +3233,40 @@ jobs:
               return digits >= 1 && digits <= 3;
           }
 
-          inline std::string Merge(const std::string& cur, long long now_us) {
+          // Mot cau co day so cach nhau bang " - " (vd "Cac so trung la khong tam - 13 - 16 - 33 - 36 - 43.") -> chi hien "08 13 16 33 36 43"
+          inline std::string DashRow(const std::string& s) {
+              std::vector<std::string> parts;
+              size_t p = 0;
+              while (true) {
+                  size_t q = s.find(" - ", p);
+                  if (q == std::string::npos) { parts.push_back(s.substr(p)); break; }
+                  parts.push_back(s.substr(p, q - p));
+                  p = q + 3;
+              }
+              if (parts.size() < 4) return s;
+              std::string row;
+              for (size_t i = 1; i < parts.size(); i++) {
+                  std::string t = parts[i];
+                  while (!t.empty() && (t.back() == ',' || t.back() == '.' || t.back() == ';' || t.back() == ' ')) t.pop_back();
+                  if (t.empty() || t.size() > 3) return s;
+                  for (char ch : t) if (ch < '0' || ch > '9') return s;
+                  row += (i > 1 ? " " : "") + t;
+              }
+              std::string head = TailDigits(parts[0] + ",");
+              size_t sp = head.rfind(' ');
+              std::string tok = (sp == std::string::npos) ? head : head.substr(sp + 1);
+              while (!tok.empty() && (tok.back() == ',' || tok.back() == '.' || tok.back() == ';')) tok.pop_back();
+              if (tok.empty()) return s;
+              for (char ch : tok) if (ch < '0' || ch > '9') return s;
+              return tok + " " + row;
+          }
+
+          inline std::string Merge(const std::string& cur0, long long now_us) {
               static std::string last, nums;
               static bool in_nums = false;
               static long long last_us = 0;
+              const std::string cur = DashRow(cur0);
+              if (cur != cur0) { in_nums = false; nums.clear(); last = cur; last_us = now_us; return cur; }
               std::string res = cur;
               const bool fresh = (now_us - last_us) < 9000000LL;
               if (fresh && ShortNumberChunk(cur) && (in_nums || (!last.empty() && last.back() == ','))) {
@@ -3259,6 +3289,7 @@ jobs:
               } else {
                   in_nums = false;
                   nums.clear();
+                  if (!cur.empty() && cur.back() == ',') res = TailDigits(cur);
               }
               last = res;
               last_us = now_us;
@@ -3279,18 +3310,22 @@ jobs:
           print("subtitle fix OK")
           PYEOF
 
-      - name: Add navigation hub (turn-by-turn screen) and hotspot gateway fallback
+      - name: Add navigation hub (turn-by-turn screen, speed, speed limit, voice) and hotspot gateway fallback
         shell: bash
         working-directory: src
         env:
           MUSIC_SERVER: ${{ inputs.music_server }}
           NAV_PORT: ${{ inputs.nav_port }}
         run: |
-          # big digits font for the distance (digits, space, comma, dot, k, m only)
+          # digits-only fonts: the big speed and the speed limit sign (DejaVu Sans Bold)
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
-            -r 0x20 -r 0x2C -r 0x2E -r 0x30-0x39 -r 0x6B -r 0x6D --size 52 --bpp 4 --no-compress --no-kerning \
-            --format lvgl --lv-include lvgl.h --lv-font-name music_font_big -o main/display/lvgl_display/music_font_big.c
-          test -s main/display/lvgl_display/music_font_big.c
+            -r 0x30-0x39 --size 100 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_speed -o main/display/lvgl_display/music_font_speed.c
+          test -s main/display/lvgl_display/music_font_speed.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x30-0x39 --size 28 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_lim -o main/display/lvgl_display/music_font_lim.c
+          test -s main/display/lvgl_display/music_font_lim.c
           python3 -I - <<'PYEOF'
           import os, pathlib
 
@@ -3384,10 +3419,13 @@ jobs:
               int off = 0;       // off the route, a new one is being computed
               int arrived = 0;
               int speed = 0;     // km/h
+              int lim = 0;       // speed limit of the road in km/h, 0 = unknown
               unsigned pid = 0;  // id of the latest spoken-style prompt
+              int vo = 0;        // voice of that prompt: 0 not ready, 1 ready on the server, 2 not available
               char road[64] = {};
               char dest[64] = {};
               char eta[8] = {};
+              char tm[8] = {};   // clock of the phone, HH:MM
               char prompt[96] = {};
           };
 
@@ -3409,7 +3447,8 @@ jobs:
 
           // Fonts generated by the workflow (lv_font_conv, compiled as C files like the music fonts)
           extern "C" {
-          extern const lv_font_t music_font_big;    // DejaVu Sans Bold, digits + " ,.km" only
+          extern const lv_font_t music_font_speed;  // DejaVu Sans Bold 100 px, digits only
+          extern const lv_font_t music_font_lim;    // DejaVu Sans Bold 34 px, digits only
           extern const lv_font_t music_font_sub;    // Noto Sans, Vietnamese
           extern const lv_font_t music_font_time;   // DejaVu Sans 16, Vietnamese
           }
@@ -3417,8 +3456,9 @@ jobs:
           namespace {
 
           constexpr float kPi = 3.14159265f;
-          constexpr int kIconSize = 150;
-          constexpr int kIconTop = 44;
+          constexpr int kIconSize = 150;     // the arrow is drawn in a 150 px box and scaled down to kIconBox
+          constexpr int kIconBox = 78;
+          constexpr float kScale = static_cast<float>(kIconBox) / kIconSize;
           constexpr uint32_t kCyan = 0x00E5FF;
           constexpr uint32_t kOrange = 0xFF9100;
           constexpr uint32_t kGrey = 0x607D8B;
@@ -3427,15 +3467,22 @@ jobs:
           struct NavUi {
               lv_obj_t* screen = nullptr;
               lv_obj_t* icon = nullptr;
-              lv_obj_t* dist = nullptr;
-              lv_obj_t* msg = nullptr;
+              lv_obj_t* dist = nullptr;     // distance to the next manoeuvre, under the arrow
+              lv_obj_t* msg = nullptr;      // status text that replaces the speed (no GPS, rerouting, ...)
               lv_obj_t* road = nullptr;
-              lv_obj_t* info = nullptr;
-              lv_obj_t* dest = nullptr;
+              lv_obj_t* info = nullptr;     // remaining distance and arrival time, right side
+              lv_obj_t* clock = nullptr;
+              lv_obj_t* speed = nullptr;
+              lv_obj_t* unit = nullptr;
+              lv_obj_t* sign = nullptr;     // speed limit sign (red ring, white disc)
+              lv_obj_t* sign_in = nullptr;
+              lv_obj_t* sign_num = nullptr;
+              lv_obj_t* ring = nullptr;     // red ring around the screen while speeding
               int ic = -1;
               int ang = 0;
+              int blink = 0;
               uint32_t col = kCyan;
-              std::string t_dist, t_msg, t_road, t_info, t_dest;
+              std::string t_dist, t_msg, t_road, t_info, t_clock, t_speed, t_lim;
           };
           NavUi g;
 
@@ -3496,17 +3543,18 @@ jobs:
           template <size_t N>
           void Poly(lv_layer_t* layer, float ox, float oy, const float (&p)[N], float w, float head, uint32_t col) {
               constexpr int n = static_cast<int>(N / 2);
+              const float k = kScale;
               for (int i = 0; i + 1 < n; ++i) {
-                  Bar(layer, ox + p[2 * i], oy + p[2 * i + 1], ox + p[2 * i + 2], oy + p[2 * i + 3], w, col);
+                  Bar(layer, ox + p[2 * i] * k, oy + p[2 * i + 1] * k, ox + p[2 * i + 2] * k, oy + p[2 * i + 3] * k, w * k, col);
               }
               for (int i = 1; i + 1 < n; ++i) {
-                  Dot(layer, ox + p[2 * i], oy + p[2 * i + 1], w * 0.5f, col);
+                  Dot(layer, ox + p[2 * i] * k, oy + p[2 * i + 1] * k, w * 0.5f * k, col);
               }
               const float ex = p[2 * (n - 1)];
               const float ey = p[2 * (n - 1) + 1];
               const float sx = p[2 * (n - 2)];
               const float sy = p[2 * (n - 2) + 1];
-              Head(layer, ox + ex, oy + ey, atan2f(ey - sy, ex - sx) * 180.0f / kPi, head, col);
+              Head(layer, ox + ex * k, oy + ey * k, atan2f(ey - sy, ex - sx) * 180.0f / kPi, head * k, col);
           }
 
           void IconDraw(lv_event_t* e) {
@@ -3516,8 +3564,8 @@ jobs:
               const float ox = static_cast<float>(a.x1);
               const float oy = static_cast<float>(a.y1);
               const uint32_t col = g.col;
-              constexpr float W = 15.0f;   // shaft width
-              constexpr float H = 32.0f;   // arrow head length
+              constexpr float W = 17.0f;   // shaft width (before scaling)
+              constexpr float H = 36.0f;   // arrow head length (before scaling)
               switch (g.ic) {
                   case 1: {  // left
                       static const float p[] = {100, 140, 100, 82, 46, 82};
@@ -3555,30 +3603,33 @@ jobs:
                       break;
                   }
                   case 8: {  // roundabout: ring, entry stem and the exit arrow
-                      const float cx = 75.0f;
-                      const float cy = 84.0f;
-                      const float r = 26.0f;
+                      constexpr float k = kScale;
+                      const float cx = 75.0f * k;
+                      const float cy = 84.0f * k;
+                      const float r = 26.0f * k;
                       for (int i = 0; i < 24; ++i) {
                           const float a0 = i * 2.0f * kPi / 24.0f;
                           const float a1 = (i + 1) * 2.0f * kPi / 24.0f;
                           Bar(layer, ox + cx + r * cosf(a0), oy + cy + r * sinf(a0), ox + cx + r * cosf(a1),
-                              oy + cy + r * sinf(a1), 10.0f, col);
+                              oy + cy + r * sinf(a1), 10.0f * k, col);
                       }
-                      Bar(layer, ox + cx, oy + 148.0f, ox + cx, oy + cy + r, 12.0f, col);
+                      Bar(layer, ox + cx, oy + 148.0f * k, ox + cx, oy + cy + r, 12.0f * k, col);
                       int ang = g.ang;
                       if (ang > 180) ang = 180;
                       if (ang < -180) ang = -180;
                       const float deg = -90.0f + static_cast<float>(ang);
                       const float rad = deg * kPi / 180.0f;
-                      Bar(layer, ox + cx + r * cosf(rad), oy + cy + r * sinf(rad), ox + cx + (r + 24.0f) * cosf(rad),
-                          oy + cy + (r + 24.0f) * sinf(rad), 10.0f, col);
-                      Head(layer, ox + cx + (r + 24.0f) * cosf(rad), oy + cy + (r + 24.0f) * sinf(rad), deg, 20.0f, col);
+                      Bar(layer, ox + cx + r * cosf(rad), oy + cy + r * sinf(rad), ox + cx + (r + 24.0f * k) * cosf(rad),
+                          oy + cy + (r + 24.0f * k) * sinf(rad), 10.0f * k, col);
+                      Head(layer, ox + cx + (r + 24.0f * k) * cosf(rad), oy + cy + (r + 24.0f * k) * sinf(rad), deg, 20.0f * k,
+                           col);
                       break;
                   }
                   case 9: {  // destination pin
-                      Tri(layer, ox + 46, oy + 78, ox + 104, oy + 78, ox + 75, oy + 132, kRed);
-                      Dot(layer, ox + 75, oy + 62, 34, kRed);
-                      Dot(layer, ox + 75, oy + 62, 13, 0xFFFFFF);
+                      constexpr float k = kScale;
+                      Tri(layer, ox + 46 * k, oy + 78 * k, ox + 104 * k, oy + 78 * k, ox + 75 * k, oy + 132 * k, kRed);
+                      Dot(layer, ox + 75 * k, oy + 62 * k, 34 * k, kRed);
+                      Dot(layer, ox + 75 * k, oy + 62 * k, 13 * k, 0xFFFFFF);
                       break;
                   }
                   default: {  // straight
@@ -3646,6 +3697,21 @@ jobs:
               return l;
           }
 
+          void Place(lv_obj_t* o, int x, int y) { lv_obj_align(o, LV_ALIGN_TOP_LEFT, x, y); }
+
+          lv_obj_t* MakeDisc(lv_obj_t* parent, int size, uint32_t color) {
+              lv_obj_t* d = lv_obj_create(parent);
+              lv_obj_set_size(d, size, size);
+              lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_border_width(d, 0, 0);
+              lv_obj_set_style_pad_all(d, 0, 0);
+              lv_obj_set_style_bg_color(d, lv_color_hex(color), 0);
+              lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+              lv_obj_remove_flag(d, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE);
+              return d;
+          }
+
           void Build(int w, int h) {
               g.screen = lv_obj_create(lv_layer_top());
               lv_obj_set_size(g.screen, w, h);
@@ -3658,23 +3724,58 @@ jobs:
               lv_obj_set_scrollbar_mode(g.screen, LV_SCROLLBAR_MODE_OFF);
               lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_SCROLLABLE);
 
-              g.dest = MakeLabel(g.screen, &music_font_time, 0x9E9E9E, 150, 20, true);
+              // top: clock and the road name
+              g.clock = MakeLabel(g.screen, &music_font_time, 0x9E9E9E, 100, 22, false);
+              g.road = MakeLabel(g.screen, &music_font_sub, 0xFFFFFF, 220, 44, true);
 
+              // centre: speed (or a status text when there is no speed to show)
+              g.speed = MakeLabel(g.screen, &music_font_speed, 0xFFFFFF, 300, 84, false);
+              g.unit = MakeLabel(g.screen, &music_font_time, 0x9E9E9E, 100, 192, false);
+              lv_label_set_text(g.unit, "km/h");
+              g.msg = MakeLabel(g.screen, &music_font_sub, 0xFFB74D, 250, 130, false);
+              lv_obj_add_flag(g.msg, LV_OBJ_FLAG_HIDDEN);
+
+              // bottom left: next manoeuvre arrow and its distance
               g.icon = lv_obj_create(g.screen);
-              lv_obj_set_size(g.icon, kIconSize, kIconSize);
-              lv_obj_align(g.icon, LV_ALIGN_TOP_MID, 0, kIconTop);
+              lv_obj_set_size(g.icon, kIconBox, kIconBox);
+              Place(g.icon, 36, 204);
               lv_obj_set_style_bg_opa(g.icon, LV_OPA_TRANSP, 0);
               lv_obj_set_style_border_width(g.icon, 0, 0);
               lv_obj_set_style_pad_all(g.icon, 0, 0);
               lv_obj_remove_flag(g.icon, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_remove_flag(g.icon, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_add_event_cb(g.icon, IconDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              g.dist = MakeLabel(g.screen, &music_font_time, 0xFFEB3B, 90, 0, false);
+              Place(g.dist, 30, 284);
 
-              g.dist = MakeLabel(g.screen, &music_font_big, 0xFFEB3B, 270, 198, false);
-              g.msg = MakeLabel(g.screen, &music_font_sub, 0xFFB74D, 250, 204, false);
-              lv_obj_add_flag(g.msg, LV_OBJ_FLAG_HIDDEN);
-              g.road = MakeLabel(g.screen, &music_font_sub, 0xFFFFFF, 270, 262, true);
-              g.info = MakeLabel(g.screen, &music_font_time, 0x69F0AE, 230, 296, true);
+              // bottom centre: speed limit sign
+              g.sign = MakeDisc(g.screen, 88, kRed);
+              Place(g.sign, 136, 216);
+              g.sign_in = MakeDisc(g.sign, 66, 0xFFFFFF);
+              lv_obj_center(g.sign_in);
+              g.sign_num = lv_label_create(g.sign_in);
+              lv_obj_set_style_text_font(g.sign_num, &music_font_lim, 0);
+              lv_obj_set_style_text_color(g.sign_num, lv_color_hex(0x000000), 0);
+              lv_label_set_text(g.sign_num, "");
+              lv_obj_center(g.sign_num);
+              lv_obj_add_flag(g.sign, LV_OBJ_FLAG_HIDDEN);
+
+              // bottom right: what is left of the trip
+              g.info = MakeLabel(g.screen, &music_font_time, 0x69F0AE, 90, 0, false);
+              Place(g.info, 240, 248);
+
+              // red ring around the screen while speeding
+              g.ring = lv_obj_create(g.screen);
+              lv_obj_set_size(g.ring, w - 4, h - 4);
+              lv_obj_set_pos(g.ring, 2, 2);
+              lv_obj_set_style_radius(g.ring, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_opa(g.ring, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_border_width(g.ring, 10, 0);
+              lv_obj_set_style_border_color(g.ring, lv_color_hex(kRed), 0);
+              lv_obj_set_style_pad_all(g.ring, 0, 0);
+              lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_add_flag(g.ring, LV_OBJ_FLAG_HIDDEN);
           }
 
           }  // namespace
@@ -3699,6 +3800,14 @@ jobs:
           void Hide() {
               if (g.screen != nullptr) {
                   lv_obj_add_flag(g.screen, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void SetShown(lv_obj_t* o, bool shown) {
+              if (shown) {
+                  lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
               }
           }
 
@@ -3729,15 +3838,31 @@ jobs:
                   lv_obj_invalidate(g.icon);
               }
 
+              const bool speeding = msg == nullptr && st.lim > 0 && st.speed > st.lim + 3;
               if (msg != nullptr) {
-                  lv_obj_add_flag(g.dist, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_remove_flag(g.msg, LV_OBJ_FLAG_HIDDEN);
+                  SetShown(g.speed, false);
+                  SetShown(g.unit, false);
+                  SetShown(g.sign, false);
+                  SetShown(g.msg, true);
                   SetText(g.msg, g.t_msg, msg);
               } else {
-                  lv_obj_remove_flag(g.dist, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_add_flag(g.msg, LV_OBJ_FLAG_HIDDEN);
-                  SetText(g.dist, g.t_dist, FmtDist(st.dist));
+                  SetShown(g.msg, false);
+                  SetShown(g.speed, true);
+                  SetShown(g.unit, true);
+                  SetText(g.speed, g.t_speed, std::to_string(st.speed < 0 ? 0 : st.speed));
+                  SetShown(g.sign, st.lim > 0);
+                  if (st.lim > 0) {
+                      SetText(g.sign_num, g.t_lim, std::to_string(st.lim));
+                      lv_obj_center(g.sign_num);
+                  }
               }
+              lv_obj_set_style_text_color(g.speed, lv_color_hex(speeding ? kRed : 0xFFFFFF), 0);
+              // the red ring blinks once per update (the phone answers every second)
+              g.blink ^= 1;
+              SetShown(g.ring, speeding && g.blink != 0);
+
+              SetShown(g.dist, !st.arrived);
+              SetText(g.dist, g.t_dist, FmtDist(st.dist));
 
               std::string road = st.road;
               if (st.arrived) {
@@ -3747,12 +3872,12 @@ jobs:
               }
               SetText(g.road, g.t_road, road);
 
-              std::string info = FmtDist(st.remain_m) + " · " + FmtTime(st.remain_s);
+              std::string info = FmtDist(st.remain_m);
               if (st.eta[0] != 0) {
-                  info += std::string(" · ") + st.eta;
+                  info += std::string("\n") + st.eta;
               }
               SetText(g.info, g.t_info, info);
-              SetText(g.dest, g.t_dest, st.dest[0] != 0 ? std::string("Đến: ") + st.dest : std::string());
+              SetText(g.clock, g.t_clock, st.tm);
           }
 
           }  // namespace nav_ui
@@ -3843,10 +3968,13 @@ jobs:
               st.off = Num(root, "off", 0);
               st.arrived = Num(root, "ar", 0);
               st.speed = Num(root, "sp", 0);
+              st.lim = Num(root, "lim", 0);
               st.pid = static_cast<unsigned>(Num(root, "pid", 0));
+              st.vo = Num(root, "vo", 0);
               Str(root, "r", st.road, sizeof(st.road));
               Str(root, "dn", st.dest, sizeof(st.dest));
               Str(root, "eta", st.eta, sizeof(st.eta));
+              Str(root, "tm", st.tm, sizeof(st.tm));
               Str(root, "pt", st.prompt, sizeof(st.prompt));
               cJSON_Delete(root);
               return true;
@@ -3934,7 +4062,8 @@ jobs:
               int idle_ms = 0;
               int listen_ms = 0;
               uint32_t seen_seq = 0;
-              unsigned last_pid = 0;
+              unsigned last_pid = 0;      // last prompt that was handled (spoken, beeped or skipped)
+              int wait_ms = 0;            // time spent waiting for the voice of a new prompt
               bool had_session = false;
               for (;;) {
                   vTaskDelay(pdMS_TO_TICKS(kStepMs));
@@ -3982,13 +4111,24 @@ jobs:
                       if (seq != seen_seq) {
                           seen_seq = seq;
                           Board::GetInstance().GetDisplay()->UpdateNavScreen(st);
-                          if (st.pid != last_pid) {
+                      }
+                      if (st.pid != last_pid) {
+                          if (dev != kDeviceStateIdle) {
+                              last_pid = st.pid;   // music or a chat owns the speaker: stay quiet
+                              wait_ms = 0;
+                          } else if (st.vo == 1) {
                               last_pid = st.pid;
-                              if (dev == kDeviceStateIdle && !st.arrived) {
-                                  app.Schedule([]() {
-                                      Application::GetInstance().GetAudioService().PlaySound(Lang::Sounds::OGG_POPUP);
-                                  });
-                              }
+                              wait_ms = 0;
+                              const std::string url = NavBase() + "/nav/voice.ogg?pid=" + std::to_string(st.pid);
+                              app.Schedule([url]() { Application::GetInstance().PlayVoiceUrl(url); });
+                          } else if (st.vo == 2 || wait_ms >= 4000) {   // no voice: a short beep instead
+                              last_pid = st.pid;
+                              wait_ms = 0;
+                              app.Schedule([]() {
+                                  Application::GetInstance().GetAudioService().PlaySound(Lang::Sounds::OGG_POPUP);
+                              });
+                          } else {
+                              wait_ms += kStepMs;
                           }
                       }
                   } else if (quiet && idle_ms >= kShowAfterIdleMs) {
@@ -4027,7 +4167,8 @@ jobs:
               '"display/music_ui.cc"\n'
               '                    "display/nav_ui.cc"\n'
               '                    "nav_hub.cc"\n'
-              '                    "display/lvgl_display/music_font_big.c")')])
+              '                    "display/lvgl_display/music_font_speed.c"\n'
+              '                    "display/lvgl_display/music_font_lim.c")')])
 
           # ---------------------------------------------------------------- display interface
           edit(main / "display" / "display.h", [
@@ -4196,6 +4337,17 @@ jobs:
               ("if (!s.active || GetDeviceState() != kDeviceStateNotifying || s.duration <= 0 || !g.ready) {",
                "if (!s.active || GetDeviceState() != kDeviceStateNotifying || s.duration <= 0 || !g.ready || nav_hub::Visible()) {"),
           ])
+
+          # ---------------------------------------------------------------- spoken turn prompts: play an Ogg/Opus URL through the notification player
+          edit(main / "application.h", [(
+              "    void CloseAudioChannelForMusic();\n",
+              "    void CloseAudioChannelForMusic();\n    void PlayVoiceUrl(std::string url);\n")])
+          edit(main / "application.cc", [(
+              "void Application::StopNotification() {\n",
+              "void Application::PlayVoiceUrl(std::string url) {\n"
+              "    StartNotification(std::move(url), std::vector<NotifySubtitle>());\n"
+              "}\n\n"
+              "void Application::StopNotification() {\n")])
 
           # ---------------------------------------------------------------- server address: home network or the phone's hotspot
           edit(main / "mcp_server.cc", [
