@@ -3310,7 +3310,7 @@ jobs:
           print("subtitle fix OK")
           PYEOF
 
-      - name: Add navigation hub (turn-by-turn screen, speed, speed limit, voice) and hotspot gateway fallback
+      - name: Add navigation hub (turn-by-turn screen, speed, speed limit, camera and traffic light warning, voice) and hotspot gateway fallback
         shell: bash
         working-directory: src
         env:
@@ -3420,6 +3420,8 @@ jobs:
               int arrived = 0;
               int speed = 0;     // km/h
               int lim = 0;       // speed limit of the road in km/h, 0 = unknown
+              int cam = 0;       // metres to the next camera / traffic light ahead, 0 = none
+              int ck = 0;        // what it is: 1 camera, 2 traffic light
               unsigned pid = 0;  // id of the latest spoken-style prompt
               int vo = 0;        // voice of that prompt: 0 not ready, 1 ready on the server, 2 not available
               char road[64] = {};
@@ -3478,11 +3480,13 @@ jobs:
               lv_obj_t* sign_in = nullptr;
               lv_obj_t* sign_num = nullptr;
               lv_obj_t* ring = nullptr;     // red ring around the screen while speeding
+              lv_obj_t* alert = nullptr;    // pill at the bottom: camera / traffic light ahead and its distance
+              lv_obj_t* alert_txt = nullptr;
               int ic = -1;
               int ang = 0;
               int blink = 0;
               uint32_t col = kCyan;
-              std::string t_dist, t_msg, t_road, t_info, t_clock, t_speed, t_lim;
+              std::string t_dist, t_msg, t_road, t_info, t_clock, t_speed, t_lim, t_alert;
           };
           NavUi g;
 
@@ -3738,7 +3742,7 @@ jobs:
               // bottom left: next manoeuvre arrow and its distance
               g.icon = lv_obj_create(g.screen);
               lv_obj_set_size(g.icon, kIconBox, kIconBox);
-              Place(g.icon, 36, 204);
+              Place(g.icon, 48, 198);
               lv_obj_set_style_bg_opa(g.icon, LV_OPA_TRANSP, 0);
               lv_obj_set_style_border_width(g.icon, 0, 0);
               lv_obj_set_style_pad_all(g.icon, 0, 0);
@@ -3746,7 +3750,7 @@ jobs:
               lv_obj_remove_flag(g.icon, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_add_event_cb(g.icon, IconDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.dist = MakeLabel(g.screen, &music_font_time, 0xFFEB3B, 90, 0, false);
-              Place(g.dist, 30, 284);
+              Place(g.dist, 46, 276);
 
               // bottom centre: speed limit sign
               g.sign = MakeDisc(g.screen, 88, kRed);
@@ -3762,7 +3766,7 @@ jobs:
 
               // bottom right: what is left of the trip
               g.info = MakeLabel(g.screen, &music_font_time, 0x69F0AE, 90, 0, false);
-              Place(g.info, 240, 248);
+              Place(g.info, 226, 246);
 
               // red ring around the screen while speeding
               g.ring = lv_obj_create(g.screen);
@@ -3776,6 +3780,25 @@ jobs:
               lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_add_flag(g.ring, LV_OBJ_FLAG_HIDDEN);
+
+              // bottom: camera / traffic light warning pill
+              g.alert = lv_obj_create(g.screen);
+              lv_obj_set_size(g.alert, 150, 32);
+              lv_obj_align(g.alert, LV_ALIGN_TOP_MID, 0, 304);
+              lv_obj_set_style_radius(g.alert, 16, 0);
+              lv_obj_set_style_border_width(g.alert, 0, 0);
+              lv_obj_set_style_pad_all(g.alert, 0, 0);
+              lv_obj_set_style_bg_color(g.alert, lv_color_hex(kRed), 0);
+              lv_obj_set_style_bg_opa(g.alert, LV_OPA_COVER, 0);
+              lv_obj_set_scrollbar_mode(g.alert, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_remove_flag(g.alert, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(g.alert, LV_OBJ_FLAG_CLICKABLE);
+              g.alert_txt = lv_label_create(g.alert);
+              lv_obj_set_style_text_font(g.alert_txt, &music_font_sub, 0);
+              lv_obj_set_style_text_color(g.alert_txt, lv_color_hex(0xFFFFFF), 0);
+              lv_label_set_text(g.alert_txt, "");
+              lv_obj_center(g.alert_txt);
+              lv_obj_add_flag(g.alert, LV_OBJ_FLAG_HIDDEN);
           }
 
           }  // namespace
@@ -3857,9 +3880,19 @@ jobs:
                   }
               }
               lv_obj_set_style_text_color(g.speed, lv_color_hex(speeding ? kRed : 0xFFFFFF), 0);
-              // the red ring blinks once per update (the phone answers every second)
+              // camera / traffic light ahead: pill with the distance; amber while far, red and blinking ring when close
+              const bool have_alert = msg == nullptr && st.cam > 0 && st.ck > 0;
+              const bool close_cam = have_alert && st.ck == 1 && st.cam <= 250;
+              SetShown(g.alert, have_alert);
+              if (have_alert) {
+                  lv_obj_set_style_bg_color(g.alert, lv_color_hex(st.ck == 1 ? (close_cam ? kRed : 0xF57C00) : 0xFBC02D), 0);
+                  lv_obj_set_style_text_color(g.alert_txt, lv_color_hex(st.ck == 2 ? 0x000000 : 0xFFFFFF), 0);
+                  SetText(g.alert_txt, g.t_alert, std::string(st.ck == 1 ? "Camera " : "Đèn ") + FmtDist(st.cam));
+                  lv_obj_center(g.alert_txt);
+              }
+              // the red ring blinks once per update (the phone answers every second): speeding, or a camera very close
               g.blink ^= 1;
-              SetShown(g.ring, speeding && g.blink != 0);
+              SetShown(g.ring, (speeding || close_cam) && g.blink != 0);
 
               SetShown(g.dist, !st.arrived);
               SetText(g.dist, g.t_dist, FmtDist(st.dist));
@@ -3969,6 +4002,8 @@ jobs:
               st.arrived = Num(root, "ar", 0);
               st.speed = Num(root, "sp", 0);
               st.lim = Num(root, "lim", 0);
+              st.cam = Num(root, "cam", 0);
+              st.ck = Num(root, "ck", 0);
               st.pid = static_cast<unsigned>(Num(root, "pid", 0));
               st.vo = Num(root, "vo", 0);
               Str(root, "r", st.road, sizeof(st.road));
@@ -4007,7 +4042,7 @@ jobs:
               int fails = 0;
               for (;;) {
                   const bool active = g_active.load();
-                  int wait_ms = active ? 1000 : (fails > 3 ? 15000 : 4000);
+                  int wait_ms = active ? 1000 : (fails > 3 ? 10000 : 2000);
                   if (NetworkUsable(Application::GetInstance().GetDeviceState())) {
                       nav_ui::State st;
                       if (Fetch(st)) {
@@ -4024,7 +4059,7 @@ jobs:
                               ++g_seq;
                           }
                           if (fails >= 4 && !g_active.load()) {
-                              wait_ms = 15000;
+                              wait_ms = 10000;
                           }
                       }
                   }
@@ -4057,8 +4092,8 @@ jobs:
           // View task: shows the screen when the device is quiet, hides it as soon as a conversation starts
           void ViewTask(void*) {
               constexpr int kStepMs = 250;
-              constexpr int kShowAfterIdleMs = 2000;     // quiet time before the screen comes back
-              constexpr int kListenGiveUpMs = 6000;      // a chat that stays silent this long is closed
+              constexpr int kShowAfterIdleMs = 1000;     // quiet time before the screen comes back
+              constexpr int kListenGiveUpMs = 3500;      // a chat that stays silent this long is closed
               int idle_ms = 0;
               int listen_ms = 0;
               uint32_t seen_seq = 0;
