@@ -1,4 +1,4 @@
-name: Build EchoEar v46 + Hub 8
+name: Build EchoEar v47 + Hub 11 (idle screen)
 
 on:
   workflow_dispatch:
@@ -3438,11 +3438,12 @@ jobs:
               int cam = 0;       // metres to the next camera / traffic light ahead, 0 = none
               int ck = 0;        // what it is: 1 camera, 2 traffic light
               int al_n = 0;      // warnings ahead, nearest first (at most 3)
-              int al_k[3] = {};  // kind: 1 camera, 2 traffic light, 3 residential area, 4 no overtaking, 5 toll, 6 danger
+              int al_k[3] = {};  // kind: 1 camera, 2 traffic light, 3 residential area, 4 no overtaking, 5 toll, 6 danger, 7 one-way, 8 no trucks, 101..118 OSM signs (100 + type)
               int al_m[3] = {};  // metres to it
               unsigned pid = 0;  // id of the latest spoken-style prompt
               int vo = 0;        // voice of that prompt: 0 not ready, 1 ready on the server, 2 not available
-              char road[64] = {};
+              char road[64] = {};       // road of the next manoeuvre (top, yellow)
+              char cur_road[64] = {};   // road being driven now (under the arrow, white)
               char dest[64] = {};
               char eta[8] = {};
               char tm[8] = {};   // clock of the phone, HH:MM
@@ -3519,6 +3520,7 @@ jobs:
               lv_obj_t* dist = nullptr;     // distance to the next manoeuvre, under the arrow
               lv_obj_t* msg = nullptr;      // status text that replaces the speed (no GPS, rerouting, ...)
               lv_obj_t* road = nullptr;
+              lv_obj_t* cur = nullptr;      // road being driven now, small white text under the distance (scrolls when long)
               lv_obj_t* info = nullptr;     // remaining distance and arrival time
               lv_obj_t* clock = nullptr;
               lv_obj_t* speed = nullptr;
@@ -3532,7 +3534,7 @@ jobs:
               int blink = 0;
               uint32_t ring_col = 0;
               uint32_t col = kWhite;
-              std::string t_dist, t_msg, t_road, t_info, t_clock, t_speed, t_lim;
+              std::string t_dist, t_msg, t_road, t_cur, t_info, t_clock, t_speed, t_lim;
           };
           NavUi g;
 
@@ -3730,6 +3732,11 @@ jobs:
                   Tri(layer, X(x0), Y(y0), X(x1), Y(y1), X(x2), Y(y2), c);
               };
               auto D = [&](float cx, float cy, float r, uint32_t c) { Dot(layer, X(cx), Y(cy), r * k, c); };
+              auto Line = [&](float x0, float y0, float x1, float y1, float w, uint32_t c) {
+                  Bar(layer, X(x0), Y(y0), X(x1), Y(y1), w * k, c);
+                  Dot(layer, X(x0), Y(y0), w * 0.5f * k, c);
+                  Dot(layer, X(x1), Y(y1), w * 0.5f * k, c);
+              };
               switch (s->kind) {
                   case 1: {  // camera: blue square, white camera
                       R(0, 0, 99, 99, 18, 0x2196F3);
@@ -3770,6 +3777,174 @@ jobs:
                       R(38, 46, 88, 56, 3, 0xFFFFFF);
                       R(52, 46, 60, 56, 0, 0xE53935);
                       R(70, 46, 78, 56, 0, 0xE53935);
+                      break;
+                  }
+                  case 7: {  // one-way street: blue square, white arrow pointing up
+                      R(0, 0, 99, 99, 12, 0x0D47A1, 4, 0xFFFFFF);
+                      T(50, 12, 20, 50, 80, 50, 0xFFFFFF);
+                      R(41, 46, 59, 88, 2, 0xFFFFFF);
+                      break;
+                  }
+                  case 8: {  // no trucks (P.106a): red ring, red diagonal bar top-left to bottom-right, black lorry over it
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 38, 0xFFFFFF);
+                      T(21, 13, 87, 79, 79, 87, 0xE53935);   // diagonal bar, about 11 wide
+                      T(21, 13, 79, 87, 13, 21, 0xE53935);
+                      R(20, 36, 56, 62, 3, 0x212121);
+                      R(58, 44, 80, 62, 4, 0x212121);
+                      D(33, 66, 6.5f, 0x212121);
+                      D(69, 66, 6.5f, 0x212121);
+                      break;
+                  }
+                  // ---- signs coming from OpenStreetMap, kind = 100 + type; shapes and colours follow QCVN 41:2019 (pictograms are simplified)
+                  case 101: {  // speed bump: warning triangle, black hump
+                      T(50, 4, 99, 90, 1, 90, 0xE53935);
+                      T(50, 28, 81, 79, 19, 79, 0xFFEB3B);
+                      D(50, 74, 15, 0x212121);
+                      R(30, 74, 70, 80, 0, 0xFFEB3B);
+                      R(24, 76, 76, 81, 0, 0x212121);
+                      break;
+                  }
+                  case 102: {  // railway crossing: warning triangle, black cross
+                      T(50, 4, 99, 90, 1, 90, 0xE53935);
+                      T(50, 28, 81, 79, 19, 79, 0xFFEB3B);
+                      Line(36, 52, 64, 76, 6, 0x212121);
+                      Line(64, 52, 36, 76, 6, 0x212121);
+                      break;
+                  }
+                  case 103: {  // school: warning triangle, two children
+                      T(50, 4, 99, 90, 1, 90, 0xE53935);
+                      T(50, 28, 81, 79, 19, 79, 0xFFEB3B);
+                      D(42, 49, 4.5f, 0x212121);
+                      Line(42, 55, 42, 68, 6, 0x212121);
+                      Line(42, 68, 38, 78, 4, 0x212121);
+                      Line(42, 68, 46, 78, 4, 0x212121);
+                      D(58, 53, 4, 0x212121);
+                      Line(58, 58, 58, 69, 5, 0x212121);
+                      Line(58, 69, 55, 78, 3.5f, 0x212121);
+                      Line(58, 69, 61, 78, 3.5f, 0x212121);
+                      break;
+                  }
+                  case 104: {  // stop: red octagon with a white rim
+                      for (int i = 0; i < 2; ++i) {
+                          const float in = i == 0 ? 0 : 6;
+                          const uint32_t c = i == 0 ? 0xFFFFFF : 0xE53935;
+                          R(in, 29 + in * 0.3f, 99 - in, 70 - in * 0.3f, 0, c);
+                          R(29 + in * 0.3f, in, 70 - in * 0.3f, 99 - in, 0, c);
+                          T(29 + in * 0.3f, in, 70 - in * 0.3f, in, 50, 50, c);
+                          T(99 - in, 29 + in * 0.3f, 99 - in, 70 - in * 0.3f, 50, 50, c);
+                          T(29 + in * 0.3f, 99 - in, 70 - in * 0.3f, 99 - in, 50, 50, c);
+                          T(in, 29 + in * 0.3f, in, 70 - in * 0.3f, 50, 50, c);
+                          T(in, 29 + in * 0.3f, 29 + in * 0.3f, in, 50, 50, c);
+                          T(70 - in * 0.3f, in, 99 - in, 29 + in * 0.3f, 50, 50, c);
+                          T(99 - in, 70 - in * 0.3f, 70 - in * 0.3f, 99 - in, 50, 50, c);
+                          T(29 + in * 0.3f, 99 - in, in, 70 - in * 0.3f, 50, 50, c);
+                      }
+                      R(24, 43, 76, 57, 2, 0xFFFFFF);   // white board of the lettering
+                      R(28, 47, 72, 53, 1, 0xE53935);
+                      break;
+                  }
+                  case 105: {  // give way: red triangle pointing down, white inside
+                      T(1, 10, 99, 10, 50, 92, 0xE53935);
+                      T(19, 22, 81, 22, 50, 74, 0xFFFFFF);
+                      break;
+                  }
+                  case 106: {  // no U-turn: red ring, black U-turn arrow, red slash
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 38, 0xFFFFFF);
+                      Line(36, 72, 36, 42, 8, 0x212121);
+                      Line(36, 42, 50, 30, 8, 0x212121);
+                      Line(50, 30, 64, 42, 8, 0x212121);
+                      Line(64, 42, 64, 54, 8, 0x212121);
+                      T(52, 52, 76, 52, 64, 72, 0x212121);
+                      Line(22, 22, 78, 78, 9, 0xE53935);
+                      break;
+                  }
+                  case 107: {  // no turn (either side): red ring, black T-shaped arrow, red slash
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 38, 0xFFFFFF);
+                      Line(50, 74, 50, 46, 8, 0x212121);
+                      Line(32, 46, 68, 46, 8, 0x212121);
+                      T(22, 46, 36, 34, 36, 58, 0x212121);
+                      T(78, 46, 64, 34, 64, 58, 0x212121);
+                      Line(22, 22, 78, 78, 9, 0xE53935);
+                      break;
+                  }
+                  case 108: {  // no stopping and no parking (P.130): blue disc, red rim, red cross
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 40, 0x1565C0);
+                      Line(26, 26, 74, 74, 10, 0xE53935);
+                      Line(74, 26, 26, 74, 10, 0xE53935);
+                      break;
+                  }
+                  case 109: {  // pedestrian crossing (I.423): blue square, white pedestrian on stripes
+                      R(0, 0, 99, 99, 10, 0x1565C0, 4, 0xFFFFFF);
+                      D(46, 20, 7, 0xFFFFFF);
+                      Line(46, 29, 40, 56, 9, 0xFFFFFF);
+                      Line(46, 36, 60, 46, 5, 0xFFFFFF);
+                      Line(42, 52, 54, 70, 5, 0xFFFFFF);
+                      Line(40, 56, 30, 70, 5, 0xFFFFFF);
+                      for (int i = 0; i < 4; ++i) {
+                          R(14 + i * 20, 80, 24 + i * 20, 92, 0, 0xFFFFFF);
+                      }
+                      break;
+                  }
+                  case 110: {  // priority road (I.401): blue square, white-edged yellow diamond
+                      R(0, 0, 99, 99, 10, 0x1565C0, 4, 0xFFFFFF);
+                      T(50, 6, 6, 50, 94, 50, 0xFFFFFF);
+                      T(50, 94, 6, 50, 94, 50, 0xFFFFFF);
+                      T(50, 18, 18, 50, 82, 50, 0xFFC107);
+                      T(50, 82, 18, 50, 82, 50, 0xFFC107);
+                      break;
+                  }
+                  case 111:    // no left turn (P.123a)
+                  case 112: {  // no right turn (P.123b)
+                      const bool left = s->kind == 111;
+                      const float d = left ? -1.0f : 1.0f;
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 38, 0xFFFFFF);
+                      Line(50 - d * 4, 74, 50 - d * 4, 46, 8, 0x212121);
+                      Line(50 - d * 4, 46, 50 + d * 14, 46, 8, 0x212121);
+                      T(50 + d * 30, 46, 50 + d * 14, 33, 50 + d * 14, 59, 0x212121);
+                      Line(22, 22, 78, 78, 9, 0xE53935);
+                      break;
+                  }
+                  case 113: {  // other traffic sign: blue square with an "i"
+                      R(0, 0, 99, 99, 12, 0x1565C0, 4, 0xFFFFFF);
+                      D(50, 50, 30, 0xFFFFFF);
+                      D(50, 34, 5, 0x1565C0);
+                      R(45, 44, 55, 68, 2, 0x1565C0);
+                      break;
+                  }
+                  case 114: {  // hospital (I.434): blue square, white cross
+                      R(0, 0, 99, 99, 12, 0x1565C0, 4, 0xFFFFFF);
+                      R(40, 18, 60, 82, 2, 0xFFFFFF);
+                      R(18, 40, 82, 60, 2, 0xFFFFFF);
+                      break;
+                  }
+                  case 116: {  // no entry (P.102): red disc, white bar
+                      D(50, 50, 49, 0xE53935);
+                      R(14, 41, 86, 59, 3, 0xFFFFFF);
+                      break;
+                  }
+                  case 117: {  // no motorcycles (P.104): red ring, black motorcycle
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 38, 0xFFFFFF);
+                      D(31, 62, 9, 0x212121);
+                      D(31, 62, 5, 0xFFFFFF);
+                      D(69, 62, 9, 0x212121);
+                      D(69, 62, 5, 0xFFFFFF);
+                      Line(31, 62, 46, 46, 5, 0x212121);
+                      Line(46, 46, 62, 46, 5, 0x212121);
+                      Line(46, 46, 58, 62, 5, 0x212121);
+                      Line(58, 62, 69, 62, 5, 0x212121);
+                      Line(62, 46, 69, 62, 5, 0x212121);
+                      Line(60, 38, 72, 42, 5, 0x212121);
+                      break;
+                  }
+                  case 118: {  // no vehicles (P.101): red ring, empty white disc
+                      D(50, 50, 49, 0xE53935);
+                      D(50, 50, 36, 0xFFFFFF);
                       break;
                   }
                   default: {  // danger: red triangle, yellow inside, black exclamation mark
@@ -3885,6 +4060,9 @@ jobs:
               lv_obj_remove_flag(g.icon, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_add_event_cb(g.icon, IconDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.dist = MakeLabel(g.screen, &music_font_nb, kGreen, 90, 180, kArrowY + kIconBox + 2, false);
+
+              // name of the road being driven: small white text right under the distance, it scrolls when it does not fit
+              g.cur = MakeLabel(g.screen, &music_font_time, 0xFFFFFF, 176, 180, kArrowY + kIconBox + 2 + 25, true);
 
               // remaining distance and arrival time (cyan)
               g.info = MakeLabel(g.screen, &music_font_nb, kCyan, 250, 180, 182, false);
@@ -4050,6 +4228,8 @@ jobs:
                   road = "Lối ra thứ " + std::to_string(st.ex);
               }
               SetText(g.road, g.t_road, road);
+              SetShown(g.cur, msg == nullptr && !st.arrived && st.cur_road[0] != 0);
+              SetText(g.cur, g.t_cur, st.cur_road);
 
               SetShown(g.info, msg == nullptr);
               std::string info = FmtDist(st.remain_m);
@@ -4174,6 +4354,7 @@ jobs:
               st.pid = static_cast<unsigned>(Num(root, "pid", 0));
               st.vo = Num(root, "vo", 0);
               Str(root, "r", st.road, sizeof(st.road));
+              Str(root, "cn", st.cur_road, sizeof(st.cur_road));
               Str(root, "dn", st.dest, sizeof(st.dest));
               Str(root, "eta", st.eta, sizeof(st.eta));
               Str(root, "tm", st.tm, sizeof(st.tm));
@@ -4260,10 +4441,8 @@ jobs:
           void ViewTask(void*) {
               constexpr int kStepMs = 250;
               constexpr int kShowAfterIdleMs = 1000;     // quiet time before the screen comes back
-              constexpr int kListenGiveUpMs = 3500;      // a chat that stays silent this long is closed
               constexpr int kFreshListenMs = 3000;       // right after a route starts: leave the chat after this long, noise or not
               int idle_ms = 0;
-              int listen_ms = 0;
               uint32_t seen_seq = 0;
               unsigned last_pid = 0;      // last prompt that was handled (spoken, beeped or skipped)
               int wait_ms = 0;            // time spent waiting for the voice of a new prompt
@@ -4289,7 +4468,6 @@ jobs:
                           DoHide();
                       }
                       idle_ms = 0;
-                      listen_ms = 0;
                       had_session = false;
                       fresh = false;
                       fresh_listen_ms = 0;
@@ -4312,23 +4490,16 @@ jobs:
 
                   idle_ms = quiet ? idle_ms + kStepMs : 0;
                   if (dev == kDeviceStateListening) {
-                      listen_ms = app.GetAudioService().IsVoiceDetected() ? 0 : listen_ms + kStepMs;
-                      if (listen_ms >= kListenGiveUpMs) {
-                          listen_ms = 0;
-                          app.CloseAudioChannelForMusic();   // leave the chat so that the map comes back
-                      }
+                      // a quiet chat is closed by idle_hub after 7 s (noise does not keep it open)
                       if (fresh) {
                           // the assistant has just confirmed the route: do not wait for a quiet room, 3 s of listening is enough
                           fresh_listen_ms += kStepMs;
                           if (fresh_listen_ms >= kFreshListenMs) {
                               fresh = false;
                               fresh_listen_ms = 0;
-                              listen_ms = 0;
                               app.CloseAudioChannelForMusic();
                           }
                       }
-                  } else {
-                      listen_ms = 0;
                   }
 
                   if (g_visible.load()) {
@@ -4592,6 +4763,969 @@ jobs:
           print("navigation hub patched OK")
           PYEOF
 
+      - name: Add idle screen (digital clock, date, weather on the round display) and close a quiet chat after 7 s
+        shell: bash
+        working-directory: src
+        run: |
+          # digits fonts for the idle clock (DejaVu Sans Bold)
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x30-0x3A --size 68 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_clock -o main/display/lvgl_display/music_font_clock.c
+          test -s main/display/lvgl_display/music_font_clock.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x30-0x3A --size 34 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_sec -o main/display/lvgl_display/music_font_sec.c
+          test -s main/display/lvgl_display/music_font_sec.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x30-0x39 -r 0x2D -r 0xB0 -r 0x43 --size 44 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_temp -o main/display/lvgl_display/music_font_temp.c
+          test -s main/display/lvgl_display/music_font_temp.c
+          python3 -I - <<'PYEOF'
+          import pathlib
+
+          def sub(text, old, new):
+              assert text.count(old) == 1, "idle patch failed (anchor not found exactly once): " + old[:90]
+              return text.replace(old, new)
+
+          def edit(path, pairs):
+              p = pathlib.Path(path)
+              t = p.read_text(encoding="utf-8")
+              for old, new in pairs:
+                  t = sub(t, old, new)
+              p.write_text(t, encoding="utf-8")
+
+          main = pathlib.Path("main")
+
+          (main / "display" / "idle_ui.h").write_text(r"""#pragma once
+          // Idle screen of the round display: digital clock, date, weather. Drawn with LVGL on lv_layer_top like nav_ui.
+          namespace idle_ui {
+
+          enum Icon { kSun = 0, kMoon, kPartly, kPartlyNight, kCloud, kFog, kDrizzle, kRain, kStorm, kSnow };
+
+          struct State {
+              int hh = 0, mm = 0, ss = 0;       // local time
+              int wday = 0;                     // 0 = Sunday
+              int day = 1, month = 1, year = 2026;
+              bool time_ok = false;             // false: "--:--:--"
+              bool wx_ok = false;               // weather known
+              int temp = 0, hum = 0;
+              int icon = kCloud;
+              bool night = false;
+              char desc[32] = {};               // "Mưa vừa"
+              char city[48] = {};               // "TP. Hồ Chí Minh"
+          };
+
+          void Show(int width, int height);
+          void Hide();
+          void Update(const State& st);
+
+          }  // namespace idle_ui
+          """, encoding="utf-8")
+
+          (main / "display" / "idle_ui.cc").write_text(r"""#include <lvgl.h>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <string>
+          #include "idle_ui.h"
+
+          extern "C" {
+          extern const lv_font_t music_font_clock;  // DejaVu Sans Bold 68 px, digits and ":"
+          extern const lv_font_t music_font_sec;    // DejaVu Sans Bold 34 px, digits and ":"
+          extern const lv_font_t music_font_temp;   // DejaVu Sans Bold 44 px, digits, "-", "°", "C"
+          extern const lv_font_t music_font_road;   // DejaVu Sans Bold 24 px, Vietnamese
+          extern const lv_font_t music_font_time;   // DejaVu Sans 16 px, Vietnamese
+          }
+
+          namespace {
+
+          constexpr float kPi = 3.14159265f;
+          constexpr uint32_t kCyan = 0x00E5FF;
+          constexpr uint32_t kAmber = 0xFFD54F;
+          constexpr int kIconBox = 60;
+
+          struct Ui {
+              lv_obj_t* screen = nullptr;
+              lv_obj_t* ring = nullptr;
+              lv_obj_t* wday = nullptr;
+              lv_obj_t* hm = nullptr;
+              lv_obj_t* sec = nullptr;
+              lv_obj_t* date = nullptr;
+              lv_obj_t* line = nullptr;
+              lv_obj_t* icon = nullptr;
+              lv_obj_t* temp = nullptr;
+              lv_obj_t* drop = nullptr;
+              lv_obj_t* hum = nullptr;
+              lv_obj_t* desc = nullptr;
+              lv_obj_t* city = nullptr;
+              int icon_kind = -1;
+              uint32_t cut = 0x101030;      // colour of the sky behind the moon (hides the part of the disc that makes the crescent)
+              uint32_t theme_top = 0, theme_bot = 0;
+              std::string t_wday, t_hm, t_sec, t_date, t_temp, t_hum, t_desc, t_city;
+              int last_ring = -1;
+          };
+          Ui g;
+
+          inline lv_value_precise_t P(float v) { return static_cast<lv_value_precise_t>(lroundf(v)); }
+          inline int32_t I(float v) { return static_cast<int32_t>(lroundf(v)); }
+
+          void Tri(lv_layer_t* layer, float x0, float y0, float x1, float y1, float x2, float y2, uint32_t col) {
+              lv_draw_triangle_dsc_t t;
+              lv_draw_triangle_dsc_init(&t);
+              t.p[0].x = P(x0);
+              t.p[0].y = P(y0);
+              t.p[1].x = P(x1);
+              t.p[1].y = P(y1);
+              t.p[2].x = P(x2);
+              t.p[2].y = P(y2);
+              t.color = lv_color_hex(col);
+              t.opa = LV_OPA_COVER;
+              lv_draw_triangle(layer, &t);
+          }
+
+          void Bar(lv_layer_t* layer, float x0, float y0, float x1, float y1, float w, uint32_t col) {
+              const float dx = x1 - x0;
+              const float dy = y1 - y0;
+              const float len = sqrtf(dx * dx + dy * dy);
+              if (len < 0.5f) {
+                  return;
+              }
+              const float nx = -dy / len * w * 0.5f;
+              const float ny = dx / len * w * 0.5f;
+              Tri(layer, x0 + nx, y0 + ny, x0 - nx, y0 - ny, x1 + nx, y1 + ny, col);
+              Tri(layer, x1 + nx, y1 + ny, x0 - nx, y0 - ny, x1 - nx, y1 - ny, col);
+          }
+
+          void Dot(lv_layer_t* layer, float cx, float cy, float r, uint32_t col) {
+              lv_draw_rect_dsc_t d;
+              lv_draw_rect_dsc_init(&d);
+              d.bg_opa = LV_OPA_COVER;
+              d.bg_color = lv_color_hex(col);
+              d.radius = LV_RADIUS_CIRCLE;
+              lv_area_t a = {I(cx - r), I(cy - r), I(cx + r), I(cy + r)};
+              lv_draw_rect(layer, &d, &a);
+          }
+
+          void Rect(lv_layer_t* layer, float x0, float y0, float x1, float y1, float radius, uint32_t col) {
+              lv_draw_rect_dsc_t d;
+              lv_draw_rect_dsc_init(&d);
+              d.bg_opa = LV_OPA_COVER;
+              d.bg_color = lv_color_hex(col);
+              d.radius = I(radius);
+              lv_area_t a = {I(x0), I(y0), I(x1), I(y1)};
+              lv_draw_rect(layer, &d, &a);
+          }
+
+          // ---- weather icon, drawn in a 100 x 100 design box scaled to the object ----
+          void IconDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_area_t a;
+              lv_obj_t* obj = lv_event_get_target_obj(e);
+              lv_obj_get_coords(obj, &a);
+              const float k = static_cast<float>(lv_area_get_width(&a)) / 100.0f;
+              const float ox = static_cast<float>(a.x1);
+              const float oy = static_cast<float>(a.y1);
+              auto X = [&](float v) { return ox + v * k; };
+              auto Y = [&](float v) { return oy + v * k; };
+              auto D = [&](float cx, float cy, float r, uint32_t c) { Dot(layer, X(cx), Y(cy), r * k, c); };
+              auto R = [&](float x0, float y0, float x1, float y1, float r, uint32_t c) {
+                  Rect(layer, X(x0), Y(y0), X(x1), Y(y1), r * k, c);
+              };
+              auto T = [&](float x0, float y0, float x1, float y1, float x2, float y2, uint32_t c) {
+                  Tri(layer, X(x0), Y(y0), X(x1), Y(y1), X(x2), Y(y2), c);
+              };
+              auto L = [&](float x0, float y0, float x1, float y1, float w, uint32_t c) {
+                  Bar(layer, X(x0), Y(y0), X(x1), Y(y1), w * k, c);
+                  D(x0, y0, w * 0.5f, c);
+                  D(x1, y1, w * 0.5f, c);
+              };
+              auto Sun = [&](float cx, float cy, float r) {
+                  for (int i = 0; i < 8; ++i) {
+                      const float an = i * kPi / 4.0f;
+                      L(cx + cosf(an) * r * 1.4f, cy + sinf(an) * r * 1.4f, cx + cosf(an) * r * 1.85f, cy + sinf(an) * r * 1.85f,
+                        r * 0.22f, 0xFFB300);
+                  }
+                  D(cx, cy, r, 0xFFCA28);
+                  D(cx - r * 0.2f, cy - r * 0.2f, r * 0.6f, 0xFFE082);
+              };
+              auto Moon = [&](float cx, float cy, float r) {
+                  D(cx, cy, r, 0xFFF3C4);
+                  D(cx + r * 0.55f, cy - r * 0.35f, r * 0.85f, g.cut);
+                  D(cx + r * 1.5f, cy - r * 1.3f, 1.5f, 0xFFF3C4);   // little star
+              };
+              auto Cloud = [&](float dx, float dy, uint32_t col, uint32_t shade) {
+                  R(18 + dx, 60 + dy, 88 + dx, 76 + dy, 8, shade);
+                  D(34 + dx, 62 + dy, 15, shade);
+                  D(54 + dx, 48 + dy, 21, shade);
+                  D(72 + dx, 60 + dy, 15, shade);
+                  R(18 + dx, 56 + dy, 88 + dx, 72 + dy, 8, col);
+                  D(34 + dx, 58 + dy, 15, col);
+                  D(54 + dx, 44 + dy, 21, col);
+                  D(72 + dx, 56 + dy, 15, col);
+              };
+              switch (g.icon_kind) {
+                  case idle_ui::kSun: {
+                      Sun(50, 50, 22);
+                      break;
+                  }
+                  case idle_ui::kMoon: {
+                      Moon(46, 54, 28);
+                      break;
+                  }
+                  case idle_ui::kPartly: {
+                      Sun(36, 36, 16);
+                      Cloud(8, 8, 0xFFFFFF, 0xB0BEC5);
+                      break;
+                  }
+                  case idle_ui::kPartlyNight: {
+                      Moon(34, 38, 20);
+                      Cloud(8, 8, 0xECEFF1, 0x90A4AE);
+                      break;
+                  }
+                  case idle_ui::kCloud: {
+                      Cloud(0, 0, 0xECEFF1, 0x90A4AE);
+                      break;
+                  }
+                  case idle_ui::kFog: {
+                      Cloud(0, -12, 0xCFD8DC, 0x90A4AE);
+                      L(20, 68, 80, 68, 6, 0xB0BEC5);
+                      L(30, 80, 90, 80, 6, 0xB0BEC5);
+                      L(20, 92, 70, 92, 6, 0xB0BEC5);
+                      break;
+                  }
+                  case idle_ui::kDrizzle: {
+                      Cloud(0, -12, 0xCFD8DC, 0x78909C);
+                      L(34, 66, 30, 76, 4, 0x4FC3F7);
+                      L(52, 70, 48, 80, 4, 0x4FC3F7);
+                      L(70, 66, 66, 76, 4, 0x4FC3F7);
+                      break;
+                  }
+                  case idle_ui::kRain: {
+                      Cloud(0, -14, 0xB0BEC5, 0x607D8B);
+                      L(32, 64, 24, 84, 5, 0x29B6F6);
+                      L(50, 68, 42, 88, 5, 0x29B6F6);
+                      L(68, 64, 60, 84, 5, 0x29B6F6);
+                      L(84, 68, 78, 82, 5, 0x29B6F6);
+                      break;
+                  }
+                  case idle_ui::kStorm: {
+                      Cloud(0, -14, 0x90A4AE, 0x455A64);
+                      T(60, 54, 40, 78, 56, 78, 0xFFD600);
+                      T(56, 70, 72, 70, 44, 98, 0xFFD600);
+                      L(24, 66, 18, 80, 4, 0x29B6F6);
+                      L(78, 66, 72, 80, 4, 0x29B6F6);
+                      break;
+                  }
+                  case idle_ui::kSnow: {
+                      Cloud(0, -14, 0xECEFF1, 0x90A4AE);
+                      D(32, 70, 5, 0xFFFFFF);
+                      D(50, 82, 5, 0xFFFFFF);
+                      D(68, 70, 5, 0xFFFFFF);
+                      D(41, 94, 4, 0xFFFFFF);
+                      D(77, 90, 4, 0xFFFFFF);
+                      break;
+                  }
+                  default:
+                      break;
+              }
+          }
+
+          // water drop next to the humidity
+          void DropDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_area_t a;
+              lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+              const float w = static_cast<float>(lv_area_get_width(&a));
+              const float h = static_cast<float>(lv_area_get_height(&a));
+              const float cx = a.x1 + w / 2;
+              Tri(layer, cx, a.y1, cx - w * 0.45f, a.y1 + h * 0.55f, cx + w * 0.45f, a.y1 + h * 0.55f, 0x4FC3F7);
+              Dot(layer, cx, a.y1 + h * 0.68f, w * 0.46f, 0x4FC3F7);
+          }
+
+          void SetText(lv_obj_t* o, std::string& cache, const std::string& s) {
+              if (o != nullptr && s != cache) {
+                  cache = s;
+                  lv_label_set_text(o, s.c_str());
+              }
+          }
+
+          void SetShown(lv_obj_t* o, bool shown) {
+              if (shown) {
+                  lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, int width, int cx, int y, bool scroll) {
+              lv_obj_t* l = lv_label_create(parent);
+              lv_obj_set_width(l, width);
+              if (scroll) {
+                  lv_label_set_long_mode(l, LV_LABEL_LONG_SCROLL_CIRCULAR);
+              }
+              lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+              lv_obj_set_style_text_font(l, font, 0);
+              lv_obj_align(l, LV_ALIGN_TOP_LEFT, cx - width / 2, y);
+              lv_label_set_text(l, "");
+              return l;
+          }
+
+          lv_obj_t* MakePlain(lv_obj_t* parent, int w, int h) {
+              lv_obj_t* o = lv_obj_create(parent);
+              lv_obj_set_size(o, w, h);
+              lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_border_width(o, 0, 0);
+              lv_obj_set_style_pad_all(o, 0, 0);
+              lv_obj_set_style_radius(o, 0, 0);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+              return o;
+          }
+
+          // sky colours: bright blue by day, dark blue at night, grey in the rain, purple in a storm
+          void Theme(int icon, bool night, uint32_t& top, uint32_t& bot) {
+              if (night) {
+                  top = 0x03050F;
+                  bot = 0x171B45;
+                  return;
+              }
+              switch (icon) {
+                  case idle_ui::kSun:
+                  case idle_ui::kPartly:
+                      top = 0x0B2A5B;
+                      bot = 0x2477C9;
+                      break;
+                  case idle_ui::kRain:
+                  case idle_ui::kDrizzle:
+                      top = 0x141E2B;
+                      bot = 0x3C556E;
+                      break;
+                  case idle_ui::kStorm:
+                      top = 0x120E24;
+                      bot = 0x41306A;
+                      break;
+                  case idle_ui::kSnow:
+                  case idle_ui::kFog:
+                      top = 0x1D2A38;
+                      bot = 0x607D93;
+                      break;
+                  default:
+                      top = 0x13243D;
+                      bot = 0x3B5D86;
+                      break;
+              }
+          }
+
+          void Build(int w, int h) {
+              g.screen = lv_obj_create(lv_layer_top());
+              lv_obj_set_size(g.screen, w, h);
+              lv_obj_set_pos(g.screen, 0, 0);
+              lv_obj_set_style_radius(g.screen, 0, 0);
+              lv_obj_set_style_border_width(g.screen, 0, 0);
+              lv_obj_set_style_pad_all(g.screen, 0, 0);
+              lv_obj_set_style_bg_color(g.screen, lv_color_hex(0x13243D), 0);
+              lv_obj_set_style_bg_grad_color(g.screen, lv_color_hex(0x3B5D86), 0);
+              lv_obj_set_style_bg_grad_dir(g.screen, LV_GRAD_DIR_VER, 0);
+              lv_obj_set_style_bg_opa(g.screen, LV_OPA_COVER, 0);
+              lv_obj_set_scrollbar_mode(g.screen, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_CLICKABLE);
+
+              // seconds ring around the edge
+              g.ring = lv_arc_create(g.screen);
+              lv_obj_set_size(g.ring, w - 16, h - 16);
+              lv_obj_set_pos(g.ring, 8, 8);
+              lv_arc_set_rotation(g.ring, 270);
+              lv_arc_set_bg_angles(g.ring, 0, 360);
+              lv_arc_set_range(g.ring, 0, 60);
+              lv_arc_set_value(g.ring, 0);
+              lv_obj_remove_style(g.ring, nullptr, LV_PART_KNOB);
+              lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_set_style_arc_width(g.ring, 7, LV_PART_MAIN);
+              lv_obj_set_style_arc_color(g.ring, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+              lv_obj_set_style_arc_opa(g.ring, LV_OPA_20, LV_PART_MAIN);
+              lv_obj_set_style_arc_width(g.ring, 7, LV_PART_INDICATOR);
+              lv_obj_set_style_arc_color(g.ring, lv_color_hex(kCyan), LV_PART_INDICATOR);
+              lv_obj_set_style_arc_rounded(g.ring, true, LV_PART_INDICATOR);
+
+              g.wday = MakeLabel(g.screen, &music_font_road, kAmber, 220, w / 2, 40, false);
+
+              // time: HH:MM big, :SS small and bottom aligned on the same baseline
+              lv_obj_t* row = MakePlain(g.screen, 300, music_font_clock.line_height);
+              lv_obj_set_pos(row, (w - 300) / 2, 66);
+              lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+              lv_obj_set_style_pad_column(row, 3, 0);
+              g.hm = lv_label_create(row);
+              lv_obj_set_style_text_font(g.hm, &music_font_clock, 0);
+              lv_obj_set_style_text_color(g.hm, lv_color_hex(0xFFFFFF), 0);
+              lv_label_set_text(g.hm, "");
+              g.sec = lv_label_create(row);
+              lv_obj_set_style_text_font(g.sec, &music_font_sec, 0);
+              lv_obj_set_style_text_color(g.sec, lv_color_hex(kCyan), 0);
+              lv_obj_set_style_translate_y(g.sec, -(music_font_clock.base_line - music_font_sec.base_line), 0);
+              lv_label_set_text(g.sec, "");
+
+              g.date = MakeLabel(g.screen, &music_font_road, 0xE3F2FD, 240, w / 2, 66 + music_font_clock.line_height + 2, false);
+
+              g.line = MakePlain(g.screen, 120, 2);
+              lv_obj_set_pos(g.line, (w - 120) / 2, 190);
+              lv_obj_set_style_bg_color(g.line, lv_color_hex(0xFFFFFF), 0);
+              lv_obj_set_style_bg_opa(g.line, LV_OPA_30, 0);
+              lv_obj_set_style_radius(g.line, 1, 0);
+
+              // weather row: icon, temperature, drop and humidity
+              lv_obj_t* wrow = MakePlain(g.screen, 280, kIconBox);
+              lv_obj_set_pos(wrow, (w - 280) / 2, 198);
+              lv_obj_set_flex_flow(wrow, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(wrow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+              lv_obj_set_style_pad_column(wrow, 8, 0);
+              g.icon = MakePlain(wrow, kIconBox, kIconBox);
+              lv_obj_add_event_cb(g.icon, IconDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              g.temp = lv_label_create(wrow);
+              lv_obj_set_style_text_font(g.temp, &music_font_temp, 0);
+              lv_obj_set_style_text_color(g.temp, lv_color_hex(0xFFFFFF), 0);
+              lv_label_set_text(g.temp, "");
+              lv_obj_t* hbox = MakePlain(wrow, 84, 30);
+              lv_obj_set_flex_flow(hbox, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(hbox, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+              lv_obj_set_style_pad_column(hbox, 3, 0);
+              g.drop = MakePlain(hbox, 16, 22);
+              lv_obj_add_event_cb(g.drop, DropDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              g.hum = lv_label_create(hbox);
+              lv_obj_set_style_text_font(g.hum, &music_font_road, 0);
+              lv_obj_set_style_text_color(g.hum, lv_color_hex(0xB3E5FC), 0);
+              lv_label_set_text(g.hum, "");
+
+              g.desc = MakeLabel(g.screen, &music_font_road, 0xFFFFFF, 230, w / 2, 262, false);
+              g.city = MakeLabel(g.screen, &music_font_time, 0xB0BEC5, 190, w / 2, 292, true);
+          }
+
+          }  // namespace
+
+          namespace idle_ui {
+
+          void Show(int width, int height) {
+              if (g.screen == nullptr) {
+                  Build(width, height);
+              }
+              lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(g.screen);
+              lv_obj_invalidate(g.screen);
+          }
+
+          void Hide() {
+              if (g.screen != nullptr) {
+                  lv_obj_add_flag(g.screen, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void Update(const State& st) {
+              if (g.screen == nullptr) {
+                  return;
+              }
+              static const char* const kDays[7] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
+              char b[40];
+
+              // sky
+              uint32_t top, bot;
+              const int icon = st.wx_ok ? st.icon : kCloud;
+              const bool night = st.wx_ok && st.night;
+              Theme(icon, night, top, bot);
+              if (top != g.theme_top || bot != g.theme_bot) {
+                  g.theme_top = top;
+                  g.theme_bot = bot;
+                  lv_obj_set_style_bg_color(g.screen, lv_color_hex(top), 0);
+                  lv_obj_set_style_bg_grad_color(g.screen, lv_color_hex(bot), 0);
+                  // the moon is at about 60 % of the screen height: blend the two sky colours for the part that is cut away
+                  auto mix = [](uint32_t a, uint32_t c, int t) {
+                      auto ch = [&](int sh) { return (((a >> sh) & 0xFF) * (100 - t) + ((c >> sh) & 0xFF) * t) / 100; };
+                      return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+                  };
+                  g.cut = mix(top, bot, 62);
+                  lv_obj_invalidate(g.icon);
+              }
+
+              // time and date
+              if (st.time_ok) {
+                  snprintf(b, sizeof(b), "%02d:%02d", st.hh, st.mm);
+                  SetText(g.hm, g.t_hm, b);
+                  snprintf(b, sizeof(b), ":%02d", st.ss);
+                  SetText(g.sec, g.t_sec, b);
+                  SetText(g.wday, g.t_wday, kDays[(st.wday % 7 + 7) % 7]);
+                  snprintf(b, sizeof(b), "%02d/%02d/%04d", st.day, st.month, st.year);
+                  SetText(g.date, g.t_date, b);
+                  const int v = st.ss + 1;   // 1..60: the ring is full at the end of the minute
+                  if (v != g.last_ring) {
+                      g.last_ring = v;
+                      lv_arc_set_value(g.ring, v);
+                  }
+              } else {
+                  SetText(g.hm, g.t_hm, "--:--");
+                  SetText(g.sec, g.t_sec, ":--");
+                  SetText(g.wday, g.t_wday, "");
+                  SetText(g.date, g.t_date, "");
+                  lv_arc_set_value(g.ring, 0);
+                  g.last_ring = -1;
+              }
+
+              // weather
+              if (icon != g.icon_kind) {
+                  g.icon_kind = icon;
+                  lv_obj_invalidate(g.icon);
+              }
+              if (st.wx_ok) {
+                  snprintf(b, sizeof(b), "%d°C", st.temp);
+                  SetText(g.temp, g.t_temp, b);
+                  uint32_t tc = 0xFFFFFF;
+                  if (st.temp >= 35) {
+                      tc = 0xFF8A65;
+                  } else if (st.temp >= 30) {
+                      tc = 0xFFCC80;
+                  } else if (st.temp < 22) {
+                      tc = 0x81D4FA;
+                  }
+                  lv_obj_set_style_text_color(g.temp, lv_color_hex(tc), 0);
+                  snprintf(b, sizeof(b), "%d%%", st.hum);
+                  SetText(g.hum, g.t_hum, b);
+                  SetShown(g.drop, true);
+                  SetText(g.desc, g.t_desc, st.desc);
+                  SetText(g.city, g.t_city, st.city);
+              } else {
+                  SetText(g.temp, g.t_temp, "--°C");
+                  lv_obj_set_style_text_color(g.temp, lv_color_hex(0x90A4AE), 0);
+                  SetText(g.hum, g.t_hum, "--%");
+                  SetShown(g.drop, true);
+                  SetText(g.desc, g.t_desc, "Đang cập nhật...");
+                  SetText(g.city, g.t_city, st.city);
+              }
+          }
+
+          }  // namespace idle_ui
+          """, encoding="utf-8")
+
+          (main / "idle_hub.h").write_text(r"""#pragma once
+          // Idle hub: shows the clock / date / weather screen while the device is waiting, and closes a quiet chat after 7 s.
+          namespace idle_hub {
+          void Tick();       // called once per second from the main loop; starts the tasks on the first call
+          bool Visible();    // the idle screen is up
+          }  // namespace idle_hub
+          """, encoding="utf-8")
+
+          (main / "idle_hub.cc").write_text(r"""#include "idle_hub.h"
+
+          #include <algorithm>
+          #include <atomic>
+          #include <cstring>
+          #include <ctime>
+          #include <mutex>
+          #include <string>
+
+          #include <cJSON.h>
+          #include <esp_log.h>
+          #include <esp_timer.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+
+          #include "application.h"
+          #include "audio/music_media.h"
+          #include "audio/nav_config.h"
+          #include "audio/server_addr.h"
+          #include "board.h"
+          #include "device_state.h"
+          #include "display/display.h"
+          #include "display/idle_ui.h"
+          #include "nav_hub.h"
+
+          #define TAG "IdleHub"
+
+          namespace idle_hub {
+          namespace {
+
+          constexpr int kChatIdleMs = 7000;        // a chat without any conversation for this long is closed, noise or not
+          constexpr int kShowAfterIdleMs = 800;    // quiet time before the idle screen comes up
+
+          std::atomic<bool> g_visible{false};
+          std::mutex g_mu;
+
+          struct Weather {
+              bool ok = false;
+              int temp = 0, hum = 0, icon = idle_ui::kCloud;
+              bool night = false;
+              char desc[32] = {};
+              char city[48] = {};
+          };
+          Weather g_wx;                 // guarded by g_mu
+          uint32_t g_wx_seq = 0;        // changes with every answer (guarded by g_mu)
+          bool g_synced = false;        // the phone's clock was received (guarded by g_mu)
+          int64_t g_sync_ms = 0;        // phone time (ms since 1970, UTC) at g_sync_us (guarded by g_mu)
+          int64_t g_sync_us = 0;        // esp_timer_get_time() when it was received (guarded by g_mu)
+          int g_tz = 7 * 3600;          // seconds east of UTC (guarded by g_mu)
+
+          std::string Base() {
+              return server_addr::WithPort(server_addr::Auto(nav_config::kConfiguredServer), nav_config::kPort);
+          }
+
+          void CopyStr(cJSON* root, const char* key, char* dst, size_t cap) {
+              dst[0] = 0;
+              cJSON* it = cJSON_GetObjectItem(root, key);
+              if (!cJSON_IsString(it) || it->valuestring == nullptr) {
+                  return;
+              }
+              size_t n = strlen(it->valuestring);
+              if (n >= cap) {
+                  n = cap - 1;
+                  while (n > 0 && (static_cast<unsigned char>(it->valuestring[n]) & 0xC0) == 0x80) {
+                      --n;   // never cut a UTF-8 character in half
+                  }
+              }
+              memcpy(dst, it->valuestring, n);
+              dst[n] = 0;
+          }
+
+          int IconFromName(const char* s) {
+              struct Map { const char* name; int icon; };
+              static const Map kMap[] = {{"sun", idle_ui::kSun},       {"moon", idle_ui::kMoon},       {"pcloud", idle_ui::kPartly},
+                                         {"pcloud_n", idle_ui::kPartlyNight}, {"cloud", idle_ui::kCloud}, {"fog", idle_ui::kFog},
+                                         {"drizzle", idle_ui::kDrizzle}, {"rain", idle_ui::kRain},     {"storm", idle_ui::kStorm},
+                                         {"snow", idle_ui::kSnow}};
+              for (const auto& m : kMap) {
+                  if (strcmp(s, m.name) == 0) {
+                      return m.icon;
+                  }
+              }
+              return idle_ui::kCloud;
+          }
+
+          bool ParseWeather(const std::string& body) {
+              cJSON* root = cJSON_Parse(body.c_str());
+              if (root == nullptr) {
+                  return false;
+              }
+              const int64_t us = esp_timer_get_time();
+              Weather w;
+              cJSON* ms = cJSON_GetObjectItem(root, "ms");
+              cJSON* now = cJSON_GetObjectItem(root, "now");
+              cJSON* tz = cJSON_GetObjectItem(root, "tz");
+              cJSON* ok = cJSON_GetObjectItem(root, "ok");
+              w.ok = cJSON_IsNumber(ok) && ok->valueint == 1;
+              if (w.ok) {
+                  auto num = [&](const char* k, int def) {
+                      cJSON* it = cJSON_GetObjectItem(root, k);
+                      return cJSON_IsNumber(it) ? static_cast<int>(it->valuedouble) : def;
+                  };
+                  w.temp = num("t", 0);
+                  w.hum = num("h", 0);
+                  w.night = num("day", 1) == 0;
+                  char ic[16];
+                  CopyStr(root, "ic", ic, sizeof(ic));
+                  w.icon = IconFromName(ic);
+                  CopyStr(root, "d", w.desc, sizeof(w.desc));
+              }
+              CopyStr(root, "city", w.city, sizeof(w.city));
+              {
+                  std::lock_guard<std::mutex> g(g_mu);
+                  if (cJSON_IsNumber(ms)) {
+                      g_sync_ms = static_cast<int64_t>(ms->valuedouble);
+                  } else if (cJSON_IsNumber(now)) {
+                      g_sync_ms = static_cast<int64_t>(now->valuedouble) * 1000 + 500;
+                  }
+                  if (cJSON_IsNumber(ms) || cJSON_IsNumber(now)) {
+                      g_sync_us = us;
+                      g_synced = true;
+                  }
+                  if (cJSON_IsNumber(tz)) {
+                      g_tz = static_cast<int>(tz->valuedouble);
+                  }
+                  g_wx = w;
+                  ++g_wx_seq;
+              }
+              cJSON_Delete(root);
+              return true;
+          }
+
+          bool Fetch() {
+              const std::string url = Base() + "/weather";
+              auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+              http->SetTimeout(4000);
+              if (!http->Open("GET", url)) {
+                  return false;
+              }
+              bool ok = false;
+              auto status = http->GetStatusCode();
+              if (status && *status == 200) {
+                  ok = ParseWeather(http->ReadAll());
+              }
+              http->Close();
+              return ok;
+          }
+
+          bool NetworkUsable(DeviceState s) {
+              return s == kDeviceStateIdle || s == kDeviceStateConnecting || s == kDeviceStateListening ||
+                     s == kDeviceStateSpeaking || s == kDeviceStateNotifying;
+          }
+
+          // Network task: the phone's clock and weather, once a minute (every 10 s until the first answer)
+          void PollTask(void*) {
+              bool first = true;
+              for (;;) {
+                  int wait_ms = 10000;
+                  if (NetworkUsable(Application::GetInstance().GetDeviceState())) {
+                      if (Fetch()) {
+                          first = false;
+                          wait_ms = 60000;
+                      }
+                  }
+                  (void)first;
+                  vTaskDelay(pdMS_TO_TICKS(wait_ms));
+              }
+          }
+
+          // local time in seconds since 1970 (already shifted by the time zone); false when no clock is known
+          bool LocalNow(int64_t& sec) {
+              std::lock_guard<std::mutex> g(g_mu);
+              if (g_synced) {
+                  const int64_t ms = g_sync_ms + (esp_timer_get_time() - g_sync_us) / 1000;
+                  sec = ms / 1000 + g_tz;
+                  return true;
+              }
+              const time_t t = time(nullptr);
+              if (t > 1700000000) {   // the clock was set by the server (OTA / SNTP)
+                  sec = static_cast<int64_t>(t) + g_tz;
+                  return true;
+              }
+              return false;
+          }
+
+          void BuildState(idle_ui::State& st) {
+              int64_t sec = 0;
+              st.time_ok = LocalNow(sec);
+              if (st.time_ok) {
+                  const time_t t = static_cast<time_t>(sec);
+                  struct tm tmv;
+                  gmtime_r(&t, &tmv);
+                  st.hh = tmv.tm_hour;
+                  st.mm = tmv.tm_min;
+                  st.ss = tmv.tm_sec;
+                  st.wday = tmv.tm_wday;
+                  st.day = tmv.tm_mday;
+                  st.month = tmv.tm_mon + 1;
+                  st.year = tmv.tm_year + 1900;
+              }
+              std::lock_guard<std::mutex> g(g_mu);
+              st.wx_ok = g_wx.ok;
+              st.temp = g_wx.temp;
+              st.hum = g_wx.hum;
+              st.icon = g_wx.icon;
+              st.night = g_wx.night;
+              strncpy(st.desc, g_wx.desc, sizeof(st.desc) - 1);
+              strncpy(st.city, g_wx.city, sizeof(st.city) - 1);
+          }
+
+          void DoShow() {
+              auto* display = Board::GetInstance().GetDisplay();
+              display->ShowIdleScreen();
+              idle_ui::State st;
+              BuildState(st);
+              display->UpdateIdleScreen(st);
+              g_visible.store(true);
+              ESP_LOGI(TAG, "idle screen on");
+          }
+
+          void DoHide() {
+              g_visible.store(false);
+              Board::GetInstance().GetDisplay()->HideIdleScreen();
+              ESP_LOGI(TAG, "idle screen off");
+          }
+
+          void ViewTask(void*) {
+              constexpr int kStepMs = 250;
+              int want_ms = 0;
+              bool was_listening = false;
+              int64_t listen_start = 0;
+              int last_ss = -1;
+              uint32_t seen_wx = 0;
+              for (;;) {
+                  vTaskDelay(pdMS_TO_TICKS(kStepMs));
+                  auto& app = Application::GetInstance();
+                  const DeviceState dev = app.GetDeviceState();
+                  const int64_t now_ms = esp_timer_get_time() / 1000;
+                  auto& sess = music_media::Sess();
+                  const bool music = sess.active || sess.resume_pending;
+
+                  // chat rule: 7 s without a conversation and the chat is closed, whatever noise or voices are around
+                  if (dev == kDeviceStateListening) {
+                      if (!was_listening) {
+                          was_listening = true;
+                          listen_start = now_ms;
+                      }
+                      const int64_t act = std::max<int64_t>(listen_start, music_media::ChatActivityMs().load());
+                      if (!music && now_ms - act >= kChatIdleMs) {
+                          listen_start = now_ms;
+                          ESP_LOGI(TAG, "no conversation for %d s, leaving the chat", kChatIdleMs / 1000);
+                          app.CloseAudioChannelForMusic();
+                      }
+                  } else {
+                      was_listening = false;
+                  }
+
+                  // idle screen: only while the device waits and nothing else owns the display
+                  const bool want = dev == kDeviceStateIdle && !music && !nav_hub::Active() && !nav_hub::Visible();
+                  if (!want) {
+                      want_ms = 0;
+                      if (g_visible.load()) {
+                          DoHide();
+                      }
+                      last_ss = -1;
+                      continue;
+                  }
+                  want_ms += kStepMs;
+                  if (!g_visible.load()) {
+                      if (want_ms >= kShowAfterIdleMs) {
+                          DoShow();
+                          last_ss = -1;
+                          seen_wx = 0;
+                      }
+                      continue;
+                  }
+                  idle_ui::State st;
+                  BuildState(st);
+                  uint32_t wx_seq;
+                  {
+                      std::lock_guard<std::mutex> g(g_mu);
+                      wx_seq = g_wx_seq;
+                  }
+                  if (st.ss != last_ss || wx_seq != seen_wx) {
+                      last_ss = st.ss;
+                      seen_wx = wx_seq;
+                      Board::GetInstance().GetDisplay()->UpdateIdleScreen(st);
+                  }
+              }
+          }
+
+          }  // namespace
+
+          void Tick() {
+              static bool started = false;
+              if (started) {
+                  return;
+              }
+              started = true;
+              if (xTaskCreate(PollTask, "idle_poll", 6144, nullptr, 2, nullptr) != pdPASS) {
+                  ESP_LOGE(TAG, "cannot start the poll task");
+              }
+              if (xTaskCreate(ViewTask, "idle_view", 4096, nullptr, 2, nullptr) != pdPASS) {
+                  ESP_LOGE(TAG, "cannot start the view task");
+              }
+          }
+
+          bool Visible() { return g_visible.load(); }
+
+          }  // namespace idle_hub
+          """, encoding="utf-8")
+
+
+          # ---------------------------------------------------------------- build files
+          edit(main / "CMakeLists.txt", [(
+              '"nav_hub.cc"',
+              '"nav_hub.cc"\n'
+              '                    "display/idle_ui.cc"\n'
+              '                    "idle_hub.cc"\n'
+              '                    "display/lvgl_display/music_font_clock.c"\n'
+              '                    "display/lvgl_display/music_font_sec.c"\n'
+              '                    "display/lvgl_display/music_font_temp.c"')])
+
+          # ---------------------------------------------------------------- display interface
+          edit(main / "display" / "display.h", [
+              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n'),
+              ("    virtual void HideNavScreen() {}\n",
+               "    virtual void HideNavScreen() {}\n"
+               "    virtual void ShowIdleScreen() {}\n"
+               "    virtual void UpdateIdleScreen(const idle_ui::State& state) {}\n"
+               "    virtual void HideIdleScreen() {}\n")])
+          edit(main / "display" / "emote_display.h", [(
+              "    virtual void HideNavScreen() override;\n",
+              "    virtual void HideNavScreen() override;\n"
+              "    virtual void ShowIdleScreen() override;\n"
+              "    virtual void UpdateIdleScreen(const idle_ui::State& state) override;\n"
+              "    virtual void HideIdleScreen() override;\n")])
+
+          # ---------------------------------------------------------------- emote display: the idle screen shares the private LVGL display
+          edit(main / "display" / "emote_display.cc", [
+              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n'),
+              ("static std::atomic<bool> s_nav_on{false};",
+               "static std::atomic<bool> s_idle_on{false};     // the idle screen (clock, date, weather) is up, underneath the others\n"
+               "static std::atomic<bool> s_nav_on{false};"),
+              ("    if (s_nav_on.load()) {  // the navigation screen keeps the panel\n",
+               "    if (s_nav_on.load() || s_idle_on.load()) {  // the navigation or idle screen keeps the panel\n"),
+              ("    if (s_music_vis.load()) {  // the music screen is underneath and shows again\n",
+               "    if (s_music_vis.load() || s_idle_on.load()) {  // the music or idle screen is underneath and shows again\n"),
+              ("void EmoteDisplay::RefreshAll() {",
+               r'''void EmoteDisplay::ShowIdleScreen() {
+              if (emote_handle_ == nullptr || !EnsureMusicLvgl(panel_, panel_w_, panel_h_)) {
+                  return;
+              }
+              if (!s_music_mode.load()) {
+                  s_music_mode.store(true);
+                  emote_set_anim_visible(emote_handle_, false);
+                  vTaskDelay(pdMS_TO_TICKS(120));  // let an emote transfer that is already on the bus complete
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              idle_ui::Show(panel_w_, panel_h_);
+              if (s_nav_on.load()) {
+                  nav_ui::Raise();
+              }
+              lv_obj_invalidate(lv_screen_active());
+              xSemaphoreGiveRecursive(s_lv_mtx);
+              s_idle_on.store(true);
+              s_lv_run.store(true);
+          }
+
+          void EmoteDisplay::UpdateIdleScreen(const idle_ui::State& st) {
+              if (!s_idle_on.load() || s_lv_mtx == nullptr) {
+                  return;
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              idle_ui::Update(st);
+              xSemaphoreGiveRecursive(s_lv_mtx);
+          }
+
+          void EmoteDisplay::HideIdleScreen() {
+              if (!s_idle_on.exchange(false)) {
+                  return;
+              }
+              if (s_music_vis.load() || s_nav_on.load()) {  // another screen owns the panel
+                  xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+                  idle_ui::Hide();
+                  xSemaphoreGiveRecursive(s_lv_mtx);
+                  return;
+              }
+              ReleasePanel(emote_handle_, idle_ui::Hide);
+          }
+
+          void EmoteDisplay::RefreshAll() {'''),
+          ])
+
+          # ---------------------------------------------------------------- application: hub tick, screen sleep, conversation clock
+          edit(main / "audio" / "music_media.h", [(
+              "inline std::atomic<int>& ScreenIdleTicks() { static std::atomic<int> v{0}; return v; }",
+              "inline std::atomic<int>& ScreenIdleTicks() { static std::atomic<int> v{0}; return v; }\n"
+              "inline std::atomic<long long>& ChatActivityMs() { static std::atomic<long long> v{0}; return v; }   // last speech the server heard (esp_timer ms)")])
+          edit(main / "application.cc", [
+              ('#include "nav_hub.h"\n', '#include "nav_hub.h"\n#include "idle_hub.h"\n'),
+              ("            nav_hub::Tick();\n", "            nav_hub::Tick();\n            idle_hub::Tick();\n"),
+              ("        constexpr int kSleepAfterSec = 30;\n",
+               "        const int kSleepAfterSec = idle_hub::Visible() ? 600 : 30;   // the idle clock stays on for 10 minutes\n"),
+              ('                    display->SetChatMessage("user", message.c_str());\n',
+               '                    display->SetChatMessage("user", message.c_str());\n'
+               '                    music_media::ChatActivityMs().store(esp_timer_get_time() / 1000);\n'),
+          ])
+          print("idle screen patched OK")
+          PYEOF
+
+
       - name: Build
         shell: bash
         working-directory: src
@@ -4601,5 +5735,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v15-firmware
+          name: echoear-v47-firmware
           path: src/build/merged-binary.bin
