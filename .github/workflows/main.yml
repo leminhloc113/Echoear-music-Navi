@@ -1,4 +1,4 @@
-name: Build EchoEar v47 + Hub 11 (idle screen)
+name: Build EchoEar v48 + Hub 12 (idle screen)
 
 on:
   workflow_dispatch:
@@ -3441,6 +3441,7 @@ jobs:
               int al_k[3] = {};  // kind: 1 camera, 2 traffic light, 3 residential area, 4 no overtaking, 5 toll, 6 danger, 7 one-way, 8 no trucks, 101..118 OSM signs (100 + type)
               int al_m[3] = {};  // metres to it
               unsigned pid = 0;  // id of the latest spoken-style prompt
+              int mute = 0;      // the spoken guidance is switched off (button under the road name)
               int vo = 0;        // voice of that prompt: 0 not ready, 1 ready on the server, 2 not available
               char road[64] = {};       // road of the next manoeuvre (top, yellow)
               char cur_road[64] = {};   // road being driven now (under the arrow, white)
@@ -3475,6 +3476,7 @@ jobs:
           extern const lv_font_t music_font_nb;     // DejaVu Sans Bold 22 px, digits, letters, "phút", "giờ" (distances, ETA)
           extern const lv_font_t music_font_sub;    // Noto Sans, Vietnamese
           extern const lv_font_t music_font_time;   // DejaVu Sans 16, Vietnamese
+          extern const lv_font_t music_font_cur;    // DejaVu Sans Bold 18, Vietnamese (road being driven)
           }
 
           namespace {
@@ -3523,6 +3525,9 @@ jobs:
               lv_obj_t* cur = nullptr;      // road being driven now, small white text under the distance (scrolls when long)
               lv_obj_t* info = nullptr;     // remaining distance and arrival time
               lv_obj_t* clock = nullptr;
+              lv_obj_t* mute = nullptr;     // voice on / off button (bottom centre)
+              lv_obj_t* mute_lbl = nullptr;
+              int mute_state = -1;
               lv_obj_t* speed = nullptr;
               lv_obj_t* unit = nullptr;
               lv_obj_t* sign = nullptr;     // speed limit sign (red ring, white disc)
@@ -4042,6 +4047,19 @@ jobs:
               g.clock = MakeLabel(g.screen, &music_font_nb, 0xFFFFFF, 100, 180, 22, false);
               g.road = MakeLabel(g.screen, &music_font_road, kYellow, 240, 180, 50, true);
 
+              // between the road name and the speed: voice on / off button (a tap in this area is handled by nav_hub)
+              g.mute = lv_obj_create(g.screen);
+              lv_obj_set_size(g.mute, 44, 20);
+              lv_obj_set_pos(g.mute, 158, 80);
+              lv_obj_set_style_radius(g.mute, 11, 0);
+              lv_obj_set_style_border_width(g.mute, 0, 0);
+              lv_obj_set_style_pad_all(g.mute, 0, 0);
+              lv_obj_set_style_bg_opa(g.mute, LV_OPA_COVER, 0);
+              lv_obj_remove_flag(g.mute, LV_OBJ_FLAG_SCROLLABLE);
+              g.mute_lbl = lv_label_create(g.mute);
+              lv_obj_set_style_text_font(g.mute_lbl, &music_font_time, 0);
+              lv_obj_center(g.mute_lbl);
+
               // centre: speed (green) right above its unit, or a status text when there is no speed to show
               g.speed = MakeLabel(g.screen, &music_font_speed, kGreen, 124, 180, 108, false);
               g.unit = MakeLabel(g.screen, &music_font_cl, 0xFFFFFF, 100, 180, 152, false);
@@ -4062,7 +4080,7 @@ jobs:
               g.dist = MakeLabel(g.screen, &music_font_nb, kGreen, 90, 180, kArrowY + kIconBox + 2, false);
 
               // name of the road being driven: small white text right under the distance, it scrolls when it does not fit
-              g.cur = MakeLabel(g.screen, &music_font_time, 0xFFFFFF, 176, 180, kArrowY + kIconBox + 2 + 25, true);
+              g.cur = MakeLabel(g.screen, &music_font_cur, kYellow, 176, 180, kArrowY + kIconBox + 2 + 25, true);
 
               // remaining distance and arrival time (cyan)
               g.info = MakeLabel(g.screen, &music_font_nb, kCyan, 250, 180, 182, false);
@@ -4238,6 +4256,13 @@ jobs:
               }
               SetText(g.info, g.t_info, info);
               SetText(g.clock, g.t_clock, st.tm);
+              if (g.mute != nullptr && g.mute_state != st.mute) {
+                  g.mute_state = st.mute;
+                  lv_obj_set_style_bg_color(g.mute, lv_color_hex(st.mute ? 0x4A1212 : 0x0B3D1E), 0);
+                  lv_obj_set_style_text_color(g.mute_lbl, lv_color_hex(st.mute ? 0xFF5252 : 0x22E05A), 0);
+                  lv_label_set_text(g.mute_lbl, st.mute ? "Tắt" : "Loa");
+                  lv_obj_center(g.mute_lbl);
+              }
           }
 
           }  // namespace nav_ui
@@ -4272,6 +4297,7 @@ jobs:
           #include "device_state.h"
           #include "display/display.h"
           #include "display/nav_ui.h"
+          #include "settings.h"
 
           #define TAG "NavHub"
 
@@ -4280,6 +4306,18 @@ jobs:
 
           std::atomic<bool> g_active{false};
           std::atomic<bool> g_visible{false};
+          std::atomic<bool> g_mute_dirty{false};   // toggled by a tap: saved by the view task (the touch task has a small stack)
+          std::atomic<int> g_mute{-1};   // spoken guidance off: -1 not read yet, 0 on, 1 off (kept in flash)
+
+          bool MuteNow() {
+              int m = g_mute.load();
+              if (m < 0) {
+                  Settings s("display", false);
+                  m = s.GetInt("nav_mute", 0) != 0 ? 1 : 0;
+                  g_mute.store(m);
+              }
+              return m != 0;
+          }
           std::mutex g_mu;
           nav_ui::State g_state;       // last answer of the phone (guarded by g_mu)
           uint32_t g_seq = 0;          // changes with every new answer (guarded by g_mu)
@@ -4444,6 +4482,7 @@ jobs:
               constexpr int kFreshListenMs = 3000;       // right after a route starts: leave the chat after this long, noise or not
               int idle_ms = 0;
               uint32_t seen_seq = 0;
+              int seen_mute = -1;
               unsigned last_pid = 0;      // last prompt that was handled (spoken, beeped or skipped)
               int wait_ms = 0;            // time spent waiting for the voice of a new prompt
               bool had_session = false;
@@ -4458,6 +4497,15 @@ jobs:
                       std::lock_guard<std::mutex> g(g_mu);
                       st = g_state;
                       seq = g_seq;
+                  }
+                  st.mute = MuteNow() ? 1 : 0;
+                  if (g_mute_dirty.exchange(false)) {
+                      Settings s("display", true);
+                      s.SetInt("nav_mute", st.mute);
+                  }
+                  if (st.mute != seen_mute) {
+                      seen_mute = st.mute;
+                      seq = seen_seq + 1;   // redraw the button
                   }
                   auto& app = Application::GetInstance();
                   const DeviceState dev = app.GetDeviceState();
@@ -4512,7 +4560,10 @@ jobs:
                           Board::GetInstance().GetDisplay()->UpdateNavScreen(st);
                       }
                       if (st.pid != last_pid) {
-                          if (dev != kDeviceStateIdle) {
+                          if (st.mute) {
+                              last_pid = st.pid;   // voice switched off with the button: no speech, no beep
+                              wait_ms = 0;
+                          } else if (dev != kDeviceStateIdle) {
                               last_pid = st.pid;   // music or a chat owns the speaker: stay quiet
                               wait_ms = 0;
                           } else if (st.vo == 1) {
@@ -4551,13 +4602,30 @@ jobs:
               if (xTaskCreate(PollTask, "nav_poll", 8192, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the poll task");
               }
-              if (xTaskCreate(ViewTask, "nav_view", 4096, nullptr, 2, nullptr) != pdPASS) {
+              if (xTaskCreate(ViewTask, "nav_view", 6144, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the view task");
               }
           }
 
           bool Active() { return g_active.load(); }
           bool Visible() { return g_visible.load(); }
+          bool Muted() { return MuteNow(); }
+
+          void SetMuted(bool muted) {
+              g_mute.store(muted ? 1 : 0);
+              Settings s("display", true);
+              s.SetInt("nav_mute", muted ? 1 : 0);
+          }
+
+          // Touch task, on release: the voice button is the small button between the road name and the speed on the navigation screen.
+          bool TapMute(int x, int y) {
+              if (!g_visible.load() || y < 70 || y > 106 || x < 128 || x > 232) {
+                  return false;
+              }
+              g_mute.store(MuteNow() ? 0 : 1);
+              g_mute_dirty.store(true);
+              return true;
+          }
 
           }  // namespace nav_hub
           """, encoding="utf-8")
@@ -4769,17 +4837,33 @@ jobs:
         run: |
           # digits fonts for the idle clock (DejaVu Sans Bold)
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
-            -r 0x30-0x3A --size 68 --bpp 4 --no-compress --no-kerning \
+            -r 0x30-0x3A --size 52 --bpp 4 --no-compress --no-kerning \
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_clock -o main/display/lvgl_display/music_font_clock.c
           test -s main/display/lvgl_display/music_font_clock.c
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
-            -r 0x30-0x3A --size 34 --bpp 4 --no-compress --no-kerning \
+            -r 0x30-0x3A --size 32 --bpp 4 --no-compress --no-kerning \
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_sec -o main/display/lvgl_display/music_font_sec.c
           test -s main/display/lvgl_display/music_font_sec.c
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
-            -r 0x30-0x39 -r 0x2D -r 0xB0 -r 0x43 --size 44 --bpp 4 --no-compress --no-kerning \
+            -r 0x30-0x39 -r 0x2D -r 0xB0 -r 0x43 --size 34 --bpp 4 --no-compress --no-kerning \
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_temp -o main/display/lvgl_display/music_font_temp.c
           test -s main/display/lvgl_display/music_font_temp.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x20-0x7E -r 0xA0-0x17F -r 0x1A0-0x1A1 -r 0x1AF-0x1B0 -r 0x1EA0-0x1EF9 -r 0x2013-0x2014 -r 0x2018-0x201D --size 18 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_cur -o main/display/lvgl_display/music_font_cur.c
+          test -s main/display/lvgl_display/music_font_cur.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            -r 0x20-0x7E -r 0xA0-0x17F -r 0x1A0-0x1A1 -r 0x1AF-0x1B0 -r 0x1EA0-0x1EF9 -r 0x2013-0x2014 -r 0x2018-0x201D --size 21 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_loc -o main/display/lvgl_display/music_font_loc.c
+          test -s main/display/lvgl_display/music_font_loc.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            -r 0x20-0x7E -r 0xA0-0x17F -r 0x1A0-0x1A1 -r 0x1AF-0x1B0 -r 0x1EA0-0x1EF9 -r 0x2013-0x2014 -r 0x2018-0x201D --size 21 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_locr -o main/display/lvgl_display/music_font_locr.c
+          test -s main/display/lvgl_display/music_font_locr.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            -r 0x263A -r 0x27A4 -r 0x266A -r 0x2699 -r 0x25B6 -r 0x2605 -r 0x2302 --size 36 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_ico -o main/display/lvgl_display/music_font_ico.c
+          test -s main/display/lvgl_display/music_font_ico.c
           python3 -I - <<'PYEOF'
           import pathlib
 
@@ -4796,23 +4880,209 @@ jobs:
 
           main = pathlib.Path("main")
 
+          (main / "lunar.h").write_text(r"""#pragma once
+          // Vietnamese lunar calendar (UTC+7), algorithm of Ho Ngoc Duc. All functions are pure.
+          #include <cmath>
+          namespace lunar {
+
+          inline int JdFromDate(int dd, int mm, int yy) {
+              int a = (14 - mm) / 12;
+              int y = yy + 4800 - a;
+              int m = mm + 12 * a - 3;
+              int jd = dd + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045;
+              if (jd < 2299161) {
+                  jd = dd + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
+              }
+              return jd;
+          }
+
+          inline void JdToDate(int jd, int& dd, int& mm, int& yy) {
+              int a, b, c;
+              if (jd > 2299160) {
+                  a = jd + 32044;
+                  b = (4 * a + 3) / 146097;
+                  c = a - (b * 146097) / 4;
+              } else {
+                  b = 0;
+                  c = jd + 32082;
+              }
+              int d = (4 * c + 3) / 1461;
+              int e = c - (1461 * d) / 4;
+              int m = (5 * e + 2) / 153;
+              dd = e - (153 * m + 2) / 5 + 1;
+              mm = m + 3 - 12 * (m / 10);
+              yy = b * 100 + d - 4800 + m / 10;
+          }
+
+          inline int NewMoonDay(int k, double tz) {
+              const double PI = 3.14159265358979323846;
+              double T = k / 1236.85;
+              double T2 = T * T, T3 = T2 * T;
+              double dr = PI / 180;
+              double Jd1 = 2415020.75933 + 29.53058868 * k + 0.0001178 * T2 - 0.000000155 * T3;
+              Jd1 += 0.00033 * sin((166.56 + 132.87 * T - 0.009173 * T2) * dr);
+              double M = 359.2242 + 29.10535608 * k - 0.0000333 * T2 - 0.00000347 * T3;
+              double Mpr = 306.0253 + 385.81691806 * k + 0.0107306 * T2 + 0.00001236 * T3;
+              double F = 21.2964 + 390.67050646 * k - 0.0016528 * T2 - 0.00000239 * T3;
+              double C1 = (0.1734 - 0.000393 * T) * sin(M * dr) + 0.0021 * sin(2 * dr * M);
+              C1 = C1 - 0.4068 * sin(Mpr * dr) + 0.0161 * sin(dr * 2 * Mpr);
+              C1 = C1 - 0.0004 * sin(dr * 3 * Mpr);
+              C1 = C1 + 0.0104 * sin(dr * 2 * F) - 0.0051 * sin(dr * (M + Mpr));
+              C1 = C1 - 0.0074 * sin(dr * (M - Mpr)) + 0.0004 * sin(dr * (2 * F + M));
+              C1 = C1 - 0.0004 * sin(dr * (2 * F - M)) - 0.0006 * sin(dr * (2 * F + Mpr));
+              C1 = C1 + 0.0010 * sin(dr * (2 * F - Mpr)) + 0.0005 * sin(dr * (2 * Mpr + M));
+              double deltat;
+              if (T < -11) {
+                  deltat = 0.001 + 0.000839 * T + 0.0002261 * T2 - 0.00000845 * T3 - 0.000000081 * T * T3;
+              } else {
+                  deltat = -0.000278 + 0.000265 * T + 0.000262 * T2;
+              }
+              double JdNew = Jd1 + C1 - deltat;
+              return static_cast<int>(floor(JdNew + 0.5 + tz / 24));
+          }
+
+          inline int SunLongitude(double jdn, double tz) {
+              const double PI = 3.14159265358979323846;
+              double T = (jdn - 2451545.5 - tz / 24) / 36525;
+              double T2 = T * T;
+              double dr = PI / 180;
+              double M = 357.52910 + 35999.05030 * T - 0.0001559 * T2 - 0.00000048 * T * T2;
+              double L0 = 280.46645 + 36000.76983 * T + 0.0003032 * T2;
+              double DL = (1.914600 - 0.004817 * T - 0.000014 * T2) * sin(dr * M);
+              DL = DL + (0.019993 - 0.000101 * T) * sin(dr * 2 * M) + 0.000290 * sin(dr * 3 * M);
+              double L = (L0 + DL) * dr;
+              L = L - PI * 2 * floor(L / (PI * 2));
+              return static_cast<int>(floor(L / PI * 6));
+          }
+
+          inline int LunarMonth11(int yy, double tz) {
+              int off = JdFromDate(31, 12, yy) - 2415021;
+              int k = static_cast<int>(floor(off / 29.530588853));
+              int nm = NewMoonDay(k, tz);
+              if (SunLongitude(nm, tz) >= 9) {
+                  nm = NewMoonDay(k - 1, tz);
+              }
+              return nm;
+          }
+
+          inline int LeapMonthOffset(int a11, double tz);
+
+          // small caches: the same two years are asked again and again while a date range is scanned
+          inline int CachedMonth11(int yy, double tz) {
+              static int years[4] = {0, 0, 0, 0};
+              static int vals[4] = {0, 0, 0, 0};
+              static int next = 0;
+              for (int i = 0; i < 4; ++i) {
+                  if (years[i] == yy) {
+                      return vals[i];
+                  }
+              }
+              const int v = LunarMonth11(yy, tz);
+              years[next] = yy;
+              vals[next] = v;
+              next = (next + 1) & 3;
+              return v;
+          }
+
+          inline int CachedLeapOffset(int a11, double tz) {
+              static int keys[4] = {0, 0, 0, 0};
+              static int vals[4] = {0, 0, 0, 0};
+              static int next = 0;
+              for (int i = 0; i < 4; ++i) {
+                  if (keys[i] == a11) {
+                      return vals[i];
+                  }
+              }
+              const int v = LeapMonthOffset(a11, tz);
+              keys[next] = a11;
+              vals[next] = v;
+              next = (next + 1) & 3;
+              return v;
+          }
+
+          inline int LeapMonthOffset(int a11, double tz) {
+              int k = static_cast<int>(floor((a11 - 2415021.076998695) / 29.530588853 + 0.5));
+              int last;
+              int i = 1;
+              int arc = SunLongitude(NewMoonDay(k + i, tz), tz);
+              do {
+                  last = arc;
+                  i++;
+                  arc = SunLongitude(NewMoonDay(k + i, tz), tz);
+              } while (arc != last && i < 14);
+              return i - 1;
+          }
+
+          // solar date -> lunar day / month / leap flag / year
+          inline void SolarToLunar(int dd, int mm, int yy, int& ld, int& lm, bool& leap, int& ly, double tz = 7.0) {
+              int dayNumber = JdFromDate(dd, mm, yy);
+              int k = static_cast<int>(floor((dayNumber - 2415021.076998695) / 29.530588853));
+              int monthStart = NewMoonDay(k + 1, tz);
+              if (monthStart > dayNumber) {
+                  monthStart = NewMoonDay(k, tz);
+              }
+              int a11 = CachedMonth11(yy, tz);
+              int b11 = a11;
+              if (a11 >= monthStart) {
+                  ly = yy;
+                  a11 = CachedMonth11(yy - 1, tz);
+              } else {
+                  ly = yy + 1;
+                  b11 = CachedMonth11(yy + 1, tz);
+              }
+              ld = dayNumber - monthStart + 1;
+              int diff = (monthStart - a11) / 29;
+              leap = false;
+              lm = diff + 11;
+              if (b11 - a11 > 365) {
+                  int leapOff = CachedLeapOffset(a11, tz);
+                  int leapMonth = leapOff - 2;
+                  if (leapMonth < 0) {
+                      leapMonth += 12;
+                  }
+                  if (diff >= leapOff) {
+                      lm = diff + 10;
+                      if (diff == leapOff) {
+                          leap = true;
+                      }
+                  }
+              }
+              if (lm > 12) {
+                  lm -= 12;
+              }
+              if (lm >= 11 && diff < 4) {
+                  ly -= 1;
+              }
+          }
+
+          }  // namespace lunar
+          """, encoding="utf-8")
+
           (main / "display" / "idle_ui.h").write_text(r"""#pragma once
-          // Idle screen of the round display: digital clock, date, weather. Drawn with LVGL on lv_layer_top like nav_ui.
+          // Idle screen of the round display: weather, digital clock, solar and lunar date, battery, Wi-Fi, days to the next holiday.
+          // Drawn with LVGL on lv_layer_top like nav_ui.
           namespace idle_ui {
 
-          enum Icon { kSun = 0, kMoon, kPartly, kPartlyNight, kCloud, kFog, kDrizzle, kRain, kStorm, kSnow };
+          enum Icon { kSun = 0, kMoon, kPartly, kPartlyNight, kCloud, kFog, kDrizzle, kRain, kStorm, kSnow, kOvercast };
 
           struct State {
               int hh = 0, mm = 0, ss = 0;       // local time
-              int wday = 0;                     // 0 = Sunday
               int day = 1, month = 1, year = 2026;
               bool time_ok = false;             // false: "--:--:--"
+              int lunar_day = 0, lunar_month = 0;   // 0 = unknown
+              bool lunar_leap = false;
               bool wx_ok = false;               // weather known
               int temp = 0, hum = 0;
               int icon = kCloud;
               bool night = false;
-              char desc[32] = {};               // "Mưa vừa"
-              char city[48] = {};               // "TP. Hồ Chí Minh"
+              char desc[32] = {};
+              char city[48] = {};               // province / city shown under the weather icon
+              int batt = -1;                    // battery percent, -1 = no battery information
+              bool charging = false;
+              bool wifi_ok = false;
+              int wifi_bars = 0;                // 0..3
+              int count_days = -1;              // days to the next holiday, -1 = unknown
+              char event[40] = {};              // name of that holiday
           };
 
           void Show(int width, int height);
@@ -4831,10 +5101,13 @@ jobs:
           #include "idle_ui.h"
 
           extern "C" {
-          extern const lv_font_t music_font_clock;  // DejaVu Sans Bold 68 px, digits and ":"
-          extern const lv_font_t music_font_sec;    // DejaVu Sans Bold 34 px, digits and ":"
-          extern const lv_font_t music_font_temp;   // DejaVu Sans Bold 44 px, digits, "-", "°", "C"
+          extern const lv_font_t music_font_clock;  // DejaVu Sans Bold 72 px, digits and ":"
+          extern const lv_font_t music_font_sec;    // DejaVu Sans Bold 38 px, digits and ":"
+          extern const lv_font_t music_font_temp;   // DejaVu Sans Bold 34 px, digits, "-", "°", "C"
           extern const lv_font_t music_font_road;   // DejaVu Sans Bold 24 px, Vietnamese
+          extern const lv_font_t music_font_locr;   // DejaVu Sans 21 px, Vietnamese
+          extern const lv_font_t music_font_loc;    // DejaVu Sans Bold 21 px, Vietnamese
+          extern const lv_font_t music_font_cur;    // DejaVu Sans Bold 18 px, Vietnamese
           extern const lv_font_t music_font_time;   // DejaVu Sans 16 px, Vietnamese
           }
 
@@ -4842,27 +5115,40 @@ jobs:
 
           constexpr float kPi = 3.14159265f;
           constexpr uint32_t kCyan = 0x00E5FF;
-          constexpr uint32_t kAmber = 0xFFD54F;
-          constexpr int kIconBox = 60;
+          constexpr uint32_t kGreenDark = 0x22E05A;   // province name
+          constexpr uint32_t kYellowDark = 0xFFB300;  // lunar date
+          constexpr uint32_t kYellow = 0xFFD600;      // days to the holiday
+          constexpr uint32_t kLine = 0x1E88E5;
+          constexpr int kIconBox = 74;
 
           struct Ui {
               lv_obj_t* screen = nullptr;
               lv_obj_t* ring = nullptr;
-              lv_obj_t* wday = nullptr;
               lv_obj_t* hm = nullptr;
               lv_obj_t* sec = nullptr;
               lv_obj_t* date = nullptr;
-              lv_obj_t* line = nullptr;
+              lv_obj_t* lunar = nullptr;
               lv_obj_t* icon = nullptr;
               lv_obj_t* temp = nullptr;
-              lv_obj_t* drop = nullptr;
               lv_obj_t* hum = nullptr;
-              lv_obj_t* desc = nullptr;
+              lv_obj_t* drop = nullptr;
               lv_obj_t* city = nullptr;
+              lv_obj_t* wday = nullptr;
+              lv_obj_t* batt_icon = nullptr;
+              lv_obj_t* batt_txt = nullptr;
+              lv_obj_t* wifi_icon = nullptr;
+              lv_obj_t* wifi_txt = nullptr;
+              lv_obj_t* cal = nullptr;
+              lv_obj_t* count = nullptr;
+              lv_obj_t* event = nullptr;
+              lv_obj_t* bottom = nullptr;
               int icon_kind = -1;
-              uint32_t cut = 0x101030;      // colour of the sky behind the moon (hides the part of the disc that makes the crescent)
-              uint32_t theme_top = 0, theme_bot = 0;
-              std::string t_wday, t_hm, t_sec, t_date, t_temp, t_hum, t_desc, t_city;
+              int batt = -2;
+              bool charging = false;
+              bool wifi_ok = false;
+              int wifi_bars = -1;
+              uint32_t cut = 0x000000;      // sky colour behind the moon
+              std::string t_hm, t_sec, t_date, t_lunar, t_temp, t_hum, t_city, t_wday, t_batt, t_wifi, t_count, t_event;
               int last_ring = -1;
           };
           Ui g;
@@ -4917,12 +5203,26 @@ jobs:
               lv_draw_rect(layer, &d, &a);
           }
 
+          void Arc(lv_layer_t* layer, float cx, float cy, float r, float a0, float a1, float w, uint32_t col) {
+              lv_draw_arc_dsc_t d;
+              lv_draw_arc_dsc_init(&d);
+              d.color = lv_color_hex(col);
+              d.width = I(w);
+              d.start_angle = P(a0);
+              d.end_angle = P(a1);
+              d.center.x = I(cx);
+              d.center.y = I(cy);
+              d.radius = static_cast<uint16_t>(lroundf(r));
+              d.opa = LV_OPA_COVER;
+              d.rounded = 1;
+              lv_draw_arc(layer, &d);
+          }
+
           // ---- weather icon, drawn in a 100 x 100 design box scaled to the object ----
           void IconDraw(lv_event_t* e) {
               lv_layer_t* layer = lv_event_get_layer(e);
               lv_area_t a;
-              lv_obj_t* obj = lv_event_get_target_obj(e);
-              lv_obj_get_coords(obj, &a);
+              lv_obj_get_coords(lv_event_get_target_obj(e), &a);
               const float k = static_cast<float>(lv_area_get_width(&a)) / 100.0f;
               const float ox = static_cast<float>(a.x1);
               const float oy = static_cast<float>(a.y1);
@@ -4987,6 +5287,11 @@ jobs:
                       Cloud(0, 0, 0xECEFF1, 0x90A4AE);
                       break;
                   }
+                  case idle_ui::kOvercast: {   // heavy grey sky: two clouds
+                      Cloud(-12, -14, 0x90A4AE, 0x546E7A);
+                      Cloud(6, 4, 0xB0BEC5, 0x607D8B);
+                      break;
+                  }
                   case idle_ui::kFog: {
                       Cloud(0, -12, 0xCFD8DC, 0x90A4AE);
                       L(20, 68, 80, 68, 6, 0xB0BEC5);
@@ -5039,37 +5344,92 @@ jobs:
               const float w = static_cast<float>(lv_area_get_width(&a));
               const float h = static_cast<float>(lv_area_get_height(&a));
               const float cx = a.x1 + w / 2;
-              Tri(layer, cx, a.y1, cx - w * 0.45f, a.y1 + h * 0.55f, cx + w * 0.45f, a.y1 + h * 0.55f, 0x4FC3F7);
-              Dot(layer, cx, a.y1 + h * 0.68f, w * 0.46f, 0x4FC3F7);
+              Tri(layer, cx, a.y1, cx - w * 0.45f, a.y1 + h * 0.55f, cx + w * 0.45f, a.y1 + h * 0.55f, 0x29B6F6);
+              Dot(layer, cx, a.y1 + h * 0.68f, w * 0.46f, 0x29B6F6);
           }
+
+          // battery: terminal on top, body filled from the bottom, a bolt while charging
+          void BattDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_area_t a;
+              lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+              const float w = static_cast<float>(lv_area_get_width(&a));
+              const float h = static_cast<float>(lv_area_get_height(&a));
+              const float x0 = a.x1, y0 = a.y1;
+              uint32_t col = 0x4CD964;
+              if (g.batt >= 0 && g.batt < 15) {
+                  col = 0xFF5252;
+              } else if (g.batt >= 0 && g.batt < 30) {
+                  col = 0xFFB300;
+              } else if (g.batt < 0) {
+                  col = 0x78909C;
+              }
+              Rect(layer, x0 + w * 0.3f, y0, x0 + w * 0.7f, y0 + h * 0.14f, 1, col);
+              Rect(layer, x0, y0 + h * 0.1f, x0 + w - 1, y0 + h - 1, 4, col);
+              Rect(layer, x0 + 2.5f, y0 + h * 0.1f + 2.5f, x0 + w - 3.5f, y0 + h - 3.5f, 2, 0x06210F);
+              const int lv = g.batt < 0 ? 0 : g.batt;
+              const float top = y0 + h * 0.1f + 2.5f;
+              const float bot = y0 + h - 3.5f;
+              const float fh = (bot - top) * lv / 100.0f;
+              if (fh > 1.0f) {
+                  Rect(layer, x0 + 2.5f, bot - fh, x0 + w - 3.5f, bot, 2, col);
+              }
+              if (g.charging) {
+                  const float cx = x0 + w / 2;
+                  const float cy = y0 + h * 0.56f;
+                  Tri(layer, cx + 1.5f, cy - 8, cx - 4.5f, cy + 1, cx + 0.5f, cy + 1, 0xFFFFFF);
+                  Tri(layer, cx - 1.5f, cy + 8, cx + 4.5f, cy - 1, cx - 0.5f, cy - 1, 0xFFFFFF);
+              }
+          }
+
+          // Wi-Fi: three arcs and a dot; the arcs that match the signal are bright
+          void WifiDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_area_t a;
+              lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+              const float w = static_cast<float>(lv_area_get_width(&a));
+              const float h = static_cast<float>(lv_area_get_height(&a));
+              const float cx = a.x1 + w / 2;
+              const float cy = a.y1 + h - 3;
+              const uint32_t on = g.wifi_ok ? 0x29B6F6 : 0x546E7A;
+              const uint32_t off = 0x2A4766;
+              for (int i = 0; i < 3; ++i) {
+                  const float r = 5.5f + 5.2f * i;
+                  Arc(layer, cx, cy, r, 226, 314, 3.0f, (g.wifi_ok && i < g.wifi_bars) ? on : off);
+              }
+              Dot(layer, cx, cy - 1, 2.4f, g.wifi_ok && g.wifi_bars > 0 ? on : (g.wifi_ok ? on : 0x546E7A));
+              if (!g.wifi_ok) {
+                  Bar(layer, a.x1 + 3, a.y1 + 3, a.x1 + w - 3, a.y1 + h - 2, 2.6f, 0xFF5252);
+              }
+          }
+
+          void CalDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_area_t a;
+              lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+              const float w = static_cast<float>(lv_area_get_width(&a));
+              const float h = static_cast<float>(lv_area_get_height(&a));
+              const float x0 = a.x1, y0 = a.y1;
+              Rect(layer, x0, y0 + 3, x0 + w - 1, y0 + h - 1, 5, 0xF5F5F5);
+              Rect(layer, x0, y0 + 3, x0 + w - 1, y0 + h * 0.36f, 5, 0xE53935);
+              Rect(layer, x0, y0 + h * 0.22f, x0 + w - 1, y0 + h * 0.36f, 0, 0xE53935);
+              Rect(layer, x0 + w * 0.24f, y0, x0 + w * 0.24f + 3, y0 + 7, 1, 0xBDBDBD);
+              Rect(layer, x0 + w * 0.7f, y0, x0 + w * 0.7f + 3, y0 + 7, 1, 0xBDBDBD);
+              for (int r = 0; r < 2; ++r) {
+                  for (int c = 0; c < 3; ++c) {
+                      const float px = x0 + w * (0.16f + 0.24f * c);
+                      const float py = y0 + h * (0.5f + 0.22f * r);
+                      Rect(layer, px, py, px + w * 0.16f, py + h * 0.14f, 1, 0xE53935);
+                  }
+              }
+          }
+
 
           void SetText(lv_obj_t* o, std::string& cache, const std::string& s) {
               if (o != nullptr && s != cache) {
                   cache = s;
                   lv_label_set_text(o, s.c_str());
               }
-          }
-
-          void SetShown(lv_obj_t* o, bool shown) {
-              if (shown) {
-                  lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
-              } else {
-                  lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-              }
-          }
-
-          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, int width, int cx, int y, bool scroll) {
-              lv_obj_t* l = lv_label_create(parent);
-              lv_obj_set_width(l, width);
-              if (scroll) {
-                  lv_label_set_long_mode(l, LV_LABEL_LONG_SCROLL_CIRCULAR);
-              }
-              lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
-              lv_obj_set_style_text_font(l, font, 0);
-              lv_obj_align(l, LV_ALIGN_TOP_LEFT, cx - width / 2, y);
-              lv_label_set_text(l, "");
-              return l;
           }
 
           lv_obj_t* MakePlain(lv_obj_t* parent, int w, int h) {
@@ -5084,38 +5444,37 @@ jobs:
               return o;
           }
 
-          // sky colours: bright blue by day, dark blue at night, grey in the rain, purple in a storm
-          void Theme(int icon, bool night, uint32_t& top, uint32_t& bot) {
-              if (night) {
-                  top = 0x03050F;
-                  bot = 0x171B45;
-                  return;
-              }
-              switch (icon) {
-                  case idle_ui::kSun:
-                  case idle_ui::kPartly:
-                      top = 0x0B2A5B;
-                      bot = 0x2477C9;
-                      break;
-                  case idle_ui::kRain:
-                  case idle_ui::kDrizzle:
-                      top = 0x141E2B;
-                      bot = 0x3C556E;
-                      break;
-                  case idle_ui::kStorm:
-                      top = 0x120E24;
-                      bot = 0x41306A;
-                      break;
-                  case idle_ui::kSnow:
-                  case idle_ui::kFog:
-                      top = 0x1D2A38;
-                      bot = 0x607D93;
-                      break;
-                  default:
-                      top = 0x13243D;
-                      bot = 0x3B5D86;
-                      break;
-              }
+          lv_obj_t* MakeRow(lv_obj_t* parent, int x, int y, int w, int h, int gap, lv_flex_align_t main_place) {
+              lv_obj_t* r = MakePlain(parent, w, h);
+              lv_obj_set_pos(r, x, y);
+              lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(r, main_place, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+              lv_obj_set_style_pad_column(r, gap, 0);
+              return r;
+          }
+
+          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
+              lv_obj_t* l = lv_label_create(parent);
+              lv_obj_set_style_text_font(l, font, 0);
+              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+              lv_label_set_text(l, "");
+              return l;
+          }
+
+          void HLine(lv_obj_t* parent, int x, int y, int w) {
+              lv_obj_t* l = MakePlain(parent, w, 2);
+              lv_obj_set_pos(l, x, y);
+              lv_obj_set_style_bg_color(l, lv_color_hex(kLine), 0);
+              lv_obj_set_style_bg_opa(l, LV_OPA_70, 0);
+              lv_obj_set_style_radius(l, 1, 0);
+          }
+
+          void VLine(lv_obj_t* parent, int x, int y, int h, uint32_t col) {
+              lv_obj_t* l = MakePlain(parent, 2, h);
+              lv_obj_set_pos(l, x, y);
+              lv_obj_set_style_bg_color(l, lv_color_hex(col), 0);
+              lv_obj_set_style_bg_opa(l, LV_OPA_80, 0);
+              lv_obj_set_style_radius(l, 1, 0);
           }
 
           void Build(int w, int h) {
@@ -5125,15 +5484,27 @@ jobs:
               lv_obj_set_style_radius(g.screen, 0, 0);
               lv_obj_set_style_border_width(g.screen, 0, 0);
               lv_obj_set_style_pad_all(g.screen, 0, 0);
-              lv_obj_set_style_bg_color(g.screen, lv_color_hex(0x13243D), 0);
-              lv_obj_set_style_bg_grad_color(g.screen, lv_color_hex(0x3B5D86), 0);
+              lv_obj_set_style_bg_color(g.screen, lv_color_hex(0x000000), 0);
+              lv_obj_set_style_bg_grad_color(g.screen, lv_color_hex(0x000000), 0);
               lv_obj_set_style_bg_grad_dir(g.screen, LV_GRAD_DIR_VER, 0);
               lv_obj_set_style_bg_opa(g.screen, LV_OPA_COVER, 0);
               lv_obj_set_scrollbar_mode(g.screen, LV_SCROLLBAR_MODE_OFF);
               lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_CLICKABLE);
 
-              // seconds ring around the edge
+              // inner thin ring (static) and the seconds ring on the edge
+              lv_obj_t* inner = lv_obj_create(g.screen);
+              lv_obj_set_size(inner, w - 44, h - 44);
+              lv_obj_set_pos(inner, 22, 22);
+              lv_obj_set_style_radius(inner, LV_RADIUS_CIRCLE, 0);
+              lv_obj_set_style_bg_opa(inner, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_border_width(inner, 2, 0);
+              lv_obj_set_style_border_color(inner, lv_color_hex(kLine), 0);
+              lv_obj_set_style_border_opa(inner, LV_OPA_70, 0);
+              lv_obj_set_style_pad_all(inner, 0, 0);
+              lv_obj_remove_flag(inner, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(inner, LV_OBJ_FLAG_CLICKABLE);
+
               g.ring = lv_arc_create(g.screen);
               lv_obj_set_size(g.ring, w - 16, h - 16);
               lv_obj_set_pos(g.ring, 8, 8);
@@ -5144,63 +5515,78 @@ jobs:
               lv_obj_remove_style(g.ring, nullptr, LV_PART_KNOB);
               lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_CLICKABLE);
               lv_obj_set_style_arc_width(g.ring, 7, LV_PART_MAIN);
-              lv_obj_set_style_arc_color(g.ring, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-              lv_obj_set_style_arc_opa(g.ring, LV_OPA_20, LV_PART_MAIN);
+              lv_obj_set_style_arc_color(g.ring, lv_color_hex(0x0D3B78), LV_PART_MAIN);
               lv_obj_set_style_arc_width(g.ring, 7, LV_PART_INDICATOR);
               lv_obj_set_style_arc_color(g.ring, lv_color_hex(kCyan), LV_PART_INDICATOR);
               lv_obj_set_style_arc_rounded(g.ring, true, LV_PART_INDICATOR);
 
-              g.wday = MakeLabel(g.screen, &music_font_road, kAmber, 220, w / 2, 40, false);
-
-              // time: HH:MM big, :SS small and bottom aligned on the same baseline
-              lv_obj_t* row = MakePlain(g.screen, 300, music_font_clock.line_height);
-              lv_obj_set_pos(row, (w - 300) / 2, 66);
-              lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-              lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
-              lv_obj_set_style_pad_column(row, 3, 0);
-              g.hm = lv_label_create(row);
-              lv_obj_set_style_text_font(g.hm, &music_font_clock, 0);
-              lv_obj_set_style_text_color(g.hm, lv_color_hex(0xFFFFFF), 0);
-              lv_label_set_text(g.hm, "");
-              g.sec = lv_label_create(row);
-              lv_obj_set_style_text_font(g.sec, &music_font_sec, 0);
-              lv_obj_set_style_text_color(g.sec, lv_color_hex(kCyan), 0);
-              lv_obj_set_style_translate_y(g.sec, -(music_font_clock.base_line - music_font_sec.base_line), 0);
-              lv_label_set_text(g.sec, "");
-
-              g.date = MakeLabel(g.screen, &music_font_road, 0xE3F2FD, 240, w / 2, 66 + music_font_clock.line_height + 2, false);
-
-              g.line = MakePlain(g.screen, 120, 2);
-              lv_obj_set_pos(g.line, (w - 120) / 2, 190);
-              lv_obj_set_style_bg_color(g.line, lv_color_hex(0xFFFFFF), 0);
-              lv_obj_set_style_bg_opa(g.line, LV_OPA_30, 0);
-              lv_obj_set_style_radius(g.line, 1, 0);
-
-              // weather row: icon, temperature, drop and humidity
-              lv_obj_t* wrow = MakePlain(g.screen, 280, kIconBox);
-              lv_obj_set_pos(wrow, (w - 280) / 2, 198);
-              lv_obj_set_flex_flow(wrow, LV_FLEX_FLOW_ROW);
-              lv_obj_set_flex_align(wrow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-              lv_obj_set_style_pad_column(wrow, 8, 0);
-              g.icon = MakePlain(wrow, kIconBox, kIconBox);
+              // top: weather icon, temperature and humidity; the province sits under the icon at the left edge
+              g.icon = MakePlain(g.screen, kIconBox, kIconBox);
+              lv_obj_set_pos(g.icon, 94, 48);
               lv_obj_add_event_cb(g.icon, IconDraw, LV_EVENT_DRAW_MAIN, nullptr);
-              g.temp = lv_label_create(wrow);
-              lv_obj_set_style_text_font(g.temp, &music_font_temp, 0);
-              lv_obj_set_style_text_color(g.temp, lv_color_hex(0xFFFFFF), 0);
-              lv_label_set_text(g.temp, "");
-              lv_obj_t* hbox = MakePlain(wrow, 84, 30);
-              lv_obj_set_flex_flow(hbox, LV_FLEX_FLOW_ROW);
-              lv_obj_set_flex_align(hbox, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-              lv_obj_set_style_pad_column(hbox, 3, 0);
-              g.drop = MakePlain(hbox, 16, 22);
+              g.temp = MakeLabel(g.screen, &music_font_temp, 0xFFFFFF);
+              lv_obj_set_pos(g.temp, 174, 56);
+              g.drop = MakePlain(g.screen, 14, 19);
+              lv_obj_set_pos(g.drop, 174, 100);
               lv_obj_add_event_cb(g.drop, DropDraw, LV_EVENT_DRAW_MAIN, nullptr);
-              g.hum = lv_label_create(hbox);
-              lv_obj_set_style_text_font(g.hum, &music_font_road, 0);
-              lv_obj_set_style_text_color(g.hum, lv_color_hex(0xB3E5FC), 0);
-              lv_label_set_text(g.hum, "");
+              g.hum = MakeLabel(g.screen, &music_font_cur, 0xFFFFFF);
+              lv_obj_set_pos(g.hum, 191, 100);
+              g.city = MakeLabel(g.screen, &music_font_locr, kGreenDark);
+              lv_obj_set_style_text_letter_space(g.city, -1, 0);
+              lv_obj_set_width(g.city, 176);
+              lv_label_set_long_mode(g.city, LV_LABEL_LONG_SCROLL_CIRCULAR);
+              lv_obj_set_pos(g.city, 42, 130);
+              g.wday = MakeLabel(g.screen, &music_font_loc, kYellow);
+              lv_obj_set_width(g.wday, 90);
+              lv_obj_set_style_text_align(g.wday, LV_TEXT_ALIGN_RIGHT, 0);
+              lv_obj_set_pos(g.wday, 228, 130);
 
-              g.desc = MakeLabel(g.screen, &music_font_road, 0xFFFFFF, 230, w / 2, 262, false);
-              g.city = MakeLabel(g.screen, &music_font_time, 0xB0BEC5, 190, w / 2, 292, true);
+              HLine(g.screen, 42, 158, 276);
+
+              // time: HH:MM big, :SS small and cyan on the same baseline
+              lv_obj_t* row = MakeRow(g.screen, (w - 290) / 2, 160, 290, music_font_clock.line_height, 6, LV_FLEX_ALIGN_CENTER);
+              lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+              g.hm = MakeLabel(row, &music_font_clock, 0xFFFFFF);
+              g.sec = MakeLabel(row, &music_font_sec, kCyan);
+              lv_obj_set_style_text_letter_space(g.hm, 8, 0);
+              lv_obj_set_style_translate_y(g.sec, -(music_font_clock.base_line - music_font_sec.base_line), 0);
+
+              // date | lunar date
+              lv_obj_t* drow = MakeRow(g.screen, (w - 290) / 2, 210, 290, 26, 20, LV_FLEX_ALIGN_CENTER);
+              g.date = MakeLabel(drow, &music_font_cur, 0xFFFFFF);
+              lv_obj_t* sep = MakePlain(drow, 2, 20);
+              lv_obj_set_style_bg_color(sep, lv_color_hex(kCyan), 0);
+              lv_obj_set_style_bg_opa(sep, LV_OPA_70, 0);
+              g.lunar = MakeLabel(drow, &music_font_cur, kYellowDark);
+
+              HLine(g.screen, 54, 238, 252);
+
+              HLine(g.screen, 76, 272, 208);
+
+              // battery | Wi-Fi
+              lv_obj_t* brow = MakeRow(g.screen, 66, 241, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
+              g.batt_icon = MakePlain(brow, 18, 26);
+              lv_obj_add_event_cb(g.batt_icon, BattDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              g.batt_txt = MakeLabel(brow, &music_font_cur, 0xFFFFFF);
+              VLine(g.screen, 179, 244, 22, kLine);
+              lv_obj_t* wrow = MakeRow(g.screen, 186, 241, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
+              g.wifi_icon = MakePlain(wrow, 26, 22);
+              lv_obj_add_event_cb(g.wifi_icon, WifiDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              g.wifi_txt = MakeLabel(wrow, &music_font_cur, 0xFFFFFF);
+
+              // bottom: calendar, days to the next holiday and its name
+              g.bottom = MakeRow(g.screen, (w - 166) / 2, 274, 166, 44, 4, LV_FLEX_ALIGN_CENTER);
+              g.cal = MakePlain(g.bottom, 22, 24);
+              lv_obj_add_event_cb(g.cal, CalDraw, LV_EVENT_DRAW_MAIN, nullptr);
+              lv_obj_t* col = MakePlain(g.bottom, 140, 44);
+              lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+              lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+              lv_obj_set_style_pad_row(col, 0, 0);
+              g.count = MakeLabel(col, &music_font_cur, kYellow);
+              g.event = MakeLabel(col, &music_font_cur, 0xFFFFFF);
+              lv_obj_set_width(g.event, 140);
+              lv_obj_set_style_text_letter_space(g.event, -1, 0);
+              lv_label_set_long_mode(g.event, LV_LABEL_LONG_SCROLL_CIRCULAR);
           }
 
           }  // namespace
@@ -5226,37 +5612,33 @@ jobs:
               if (g.screen == nullptr) {
                   return;
               }
-              static const char* const kDays[7] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
-              char b[40];
+              char b[48];
 
-              // sky
-              uint32_t top, bot;
-              const int icon = st.wx_ok ? st.icon : kCloud;
-              const bool night = st.wx_ok && st.night;
-              Theme(icon, night, top, bot);
-              if (top != g.theme_top || bot != g.theme_bot) {
-                  g.theme_top = top;
-                  g.theme_bot = bot;
-                  lv_obj_set_style_bg_color(g.screen, lv_color_hex(top), 0);
-                  lv_obj_set_style_bg_grad_color(g.screen, lv_color_hex(bot), 0);
-                  // the moon is at about 60 % of the screen height: blend the two sky colours for the part that is cut away
-                  auto mix = [](uint32_t a, uint32_t c, int t) {
-                      auto ch = [&](int sh) { return (((a >> sh) & 0xFF) * (100 - t) + ((c >> sh) & 0xFF) * t) / 100; };
-                      return (ch(16) << 16) | (ch(8) << 8) | ch(0);
-                  };
-                  g.cut = mix(top, bot, 62);
-                  lv_obj_invalidate(g.icon);
-              }
-
-              // time and date
+              // time and dates
               if (st.time_ok) {
                   snprintf(b, sizeof(b), "%02d:%02d", st.hh, st.mm);
                   SetText(g.hm, g.t_hm, b);
                   snprintf(b, sizeof(b), ":%02d", st.ss);
                   SetText(g.sec, g.t_sec, b);
-                  SetText(g.wday, g.t_wday, kDays[(st.wday % 7 + 7) % 7]);
                   snprintf(b, sizeof(b), "%02d/%02d/%04d", st.day, st.month, st.year);
                   SetText(g.date, g.t_date, b);
+                  if (st.lunar_day > 0) {
+                      snprintf(b, sizeof(b), "Âm %d/%d%s", st.lunar_day, st.lunar_month, st.lunar_leap ? " nh" : "");
+                      SetText(g.lunar, g.t_lunar, b);
+                  } else {
+                      SetText(g.lunar, g.t_lunar, "");
+                  }
+                  {
+                      static const char* const kWd[7] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
+                      int yy = st.year, mm = st.month;
+                      if (mm < 3) {
+                          mm += 12;
+                          yy -= 1;
+                      }
+                      const int k = yy % 100, j = yy / 100;
+                      const int h = (st.day + 13 * (mm + 1) / 5 + k + k / 4 + j / 4 + 5 * j) % 7;   // 0 = Saturday
+                      SetText(g.wday, g.t_wday, kWd[(h + 6) % 7]);
+                  }
                   const int v = st.ss + 1;   // 1..60: the ring is full at the end of the minute
                   if (v != g.last_ring) {
                       g.last_ring = v;
@@ -5265,13 +5647,15 @@ jobs:
               } else {
                   SetText(g.hm, g.t_hm, "--:--");
                   SetText(g.sec, g.t_sec, ":--");
-                  SetText(g.wday, g.t_wday, "");
                   SetText(g.date, g.t_date, "");
+                  SetText(g.wday, g.t_wday, "");
+                  SetText(g.lunar, g.t_lunar, "");
                   lv_arc_set_value(g.ring, 0);
                   g.last_ring = -1;
               }
 
               // weather
+              const int icon = st.wx_ok ? st.icon : kCloud;
               if (icon != g.icon_kind) {
                   g.icon_kind = icon;
                   lv_obj_invalidate(g.icon);
@@ -5279,31 +5663,820 @@ jobs:
               if (st.wx_ok) {
                   snprintf(b, sizeof(b), "%d°C", st.temp);
                   SetText(g.temp, g.t_temp, b);
-                  uint32_t tc = 0xFFFFFF;
-                  if (st.temp >= 35) {
-                      tc = 0xFF8A65;
-                  } else if (st.temp >= 30) {
-                      tc = 0xFFCC80;
-                  } else if (st.temp < 22) {
-                      tc = 0x81D4FA;
-                  }
-                  lv_obj_set_style_text_color(g.temp, lv_color_hex(tc), 0);
-                  snprintf(b, sizeof(b), "%d%%", st.hum);
+                  snprintf(b, sizeof(b), "Độ ẩm %d%%", st.hum);
                   SetText(g.hum, g.t_hum, b);
-                  SetShown(g.drop, true);
-                  SetText(g.desc, g.t_desc, st.desc);
-                  SetText(g.city, g.t_city, st.city);
               } else {
                   SetText(g.temp, g.t_temp, "--°C");
-                  lv_obj_set_style_text_color(g.temp, lv_color_hex(0x90A4AE), 0);
-                  SetText(g.hum, g.t_hum, "--%");
-                  SetShown(g.drop, true);
-                  SetText(g.desc, g.t_desc, "Đang cập nhật...");
-                  SetText(g.city, g.t_city, st.city);
+                  SetText(g.hum, g.t_hum, "Độ ẩm --%");
+              }
+              SetText(g.city, g.t_city, st.city);
+
+              // battery and Wi-Fi
+              if (st.batt != g.batt || st.charging != g.charging) {
+                  g.batt = st.batt;
+                  g.charging = st.charging;
+                  lv_obj_invalidate(g.batt_icon);
+              }
+              if (st.batt >= 0) {
+                  snprintf(b, sizeof(b), "%d%%", st.batt);
+                  SetText(g.batt_txt, g.t_batt, b);
+              } else {
+                  SetText(g.batt_txt, g.t_batt, "--%");
+              }
+              if (st.wifi_ok != g.wifi_ok || st.wifi_bars != g.wifi_bars) {
+                  g.wifi_ok = st.wifi_ok;
+                  g.wifi_bars = st.wifi_bars;
+                  lv_obj_invalidate(g.wifi_icon);
+              }
+              SetText(g.wifi_txt, g.t_wifi, "Wi-Fi");
+              lv_obj_set_style_text_color(g.wifi_txt, lv_color_hex(st.wifi_ok ? 0xFFFFFF : 0x90A4AE), 0);
+
+              // next holiday
+              if (st.count_days >= 0 && st.event[0] != 0) {
+                  if (st.count_days == 0) {
+                      snprintf(b, sizeof(b), "Hôm nay");
+                  } else {
+                      snprintf(b, sizeof(b), "Còn %d ngày", st.count_days);
+                  }
+                  SetText(g.count, g.t_count, b);
+                  SetText(g.event, g.t_event, st.event);
+                  lv_obj_remove_flag(g.bottom, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(g.bottom, LV_OBJ_FLAG_HIDDEN);
               }
           }
 
           }  // namespace idle_ui
+          """, encoding="utf-8")
+
+          (main / "display" / "panel_ui.h").write_text(r"""#pragma once
+          // Quick-settings panel pulled down from the top of the idle screen: volume, brightness, saved Wi-Fi networks,
+          // adding a network with an on-screen keyboard. Drawn with LVGL on lv_layer_top, touch is hit-tested by hand.
+          namespace panel_ui {
+
+          enum EventType {
+              kNone = 0,
+              kVolume,       // value = 0..100 (live while dragging)
+              kBright,       // value = 5..100 (live while dragging)
+              kBrightDone,   // value = 5..100 (finger lifted: keep it)
+              kUseSaved,     // value = index of the saved network
+              kAddNet,       // ssid / pass
+              kConfigAp,     // open the configuration hotspot (192.168.4.1)
+              kClose,
+              kLaunch,       // value = application chosen on the apps page (0 chat, 1 navigation, 2 music)
+          };
+
+          struct Event {
+              EventType type = kNone;
+              int value = 0;
+              char ssid[34] = {};
+              char pass[66] = {};
+          };
+
+          struct Info {
+              int volume = 0;          // 0..100
+              int brightness = 0;      // 0..100
+              bool wifi_ok = false;
+              char ssid[36] = {};      // network in use
+              int saved_n = 0;         // saved networks (first 4 are listed)
+              char saved[4][36] = {};
+              int cur_idx = -1;        // index in saved[] of the network in use, -1 = none
+              char status[56] = {};    // e.g. "Đang kết nối ..."
+          };
+
+          void Show(int width, int height);   // must be called with the LVGL lock held
+          void Hide();
+          bool Visible();
+          void Update(const Info& info);
+          // phase: 0 press, 1 move, 2 release. Returns true when the touch was used.
+          bool Touch(int x, int y, int phase, Event& ev);
+          void SetPage(int page);             // 0 main, 1 Wi-Fi, 2 add network, 3 apps
+          void TestType(const char* ssid, const char* pass);   // previews: fill the text fields
+
+          }  // namespace panel_ui
+          """, encoding="utf-8")
+
+          (main / "display" / "panel_ui.cc").write_text(r"""#include <lvgl.h>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <string>
+          #include <vector>
+          #include "panel_ui.h"
+
+          extern "C" {
+          extern const lv_font_t music_font_loc;    // DejaVu Sans Bold 21 px, Vietnamese
+          extern const lv_font_t music_font_cur;    // DejaVu Sans Bold 18 px, Vietnamese
+          extern const lv_font_t music_font_time;   // DejaVu Sans 16 px, Vietnamese
+          extern const lv_font_t music_font_ico;    // DejaVu Sans 36 px, a few symbols for the app icons
+          }
+
+          namespace {
+
+          constexpr uint32_t kBg = 0x05080F;
+          constexpr uint32_t kCard = 0x10294D;
+          constexpr uint32_t kCardHi = 0x1E5AA8;
+          constexpr uint32_t kCyan = 0x00E5FF;
+          constexpr uint32_t kYellow = 0xFFD600;
+          constexpr uint32_t kGreen = 0x22E05A;
+          constexpr uint32_t kGrey = 0x7C8BA5;
+          constexpr uint32_t kRed = 0xFF5252;
+
+          constexpr int kTrackX0 = 64;
+          constexpr int kTrackX1 = 296;
+
+          enum Page { kMain = 0, kWifi = 1, kAdd = 2, kApps = 3 };
+          constexpr int kPages = 4;
+          enum BtnId {
+              kBtnWifi = 1, kBtnClose,
+              kBtnRow0, kBtnRow1, kBtnRow2, kBtnRow3,
+              kBtnAdd, kBtnAp, kBtnWBack,
+              kBtnABack, kBtnConnect, kBtnShow, kFieldSsid, kFieldPass,
+              kBtnAppsClose, kBtnApp0 = 40,   // app bubbles: kBtnApp0 + index
+          };
+
+          struct App {
+              const char* name;
+              const char* glyph;   // UTF-8 symbol of music_font_ico
+              uint32_t color;
+          };
+          // The launcher grid. New applications are added here (and handled in idle_hub.cc).
+          const App kAppList[] = {
+              {"Chat", "\xE2\x98\xBA", 0x1FAE4F},                 // smiley
+              {"Dẫn đường", "\xE2\x9E\xA4", 0x2979FF},            // arrow
+              {"Nhạc", "\xE2\x99\xAA", 0xE91E63},                 // note
+              {"Cài đặt", "\xE2\x9A\x99", 0x607D8B},              // gear
+          };
+          constexpr int kAppCount = sizeof(kAppList) / sizeof(kAppList[0]);
+          constexpr int kAppSettings = 3;   // index of the settings tile (opens the quick-settings page here)
+          enum KeyCode { kKeyShift = 1, kKeyDel = 2, kKeySym = 3, kKeyOk = 4 };
+
+          struct Btn {
+              lv_obj_t* box = nullptr;
+              lv_obj_t* lbl = nullptr;
+              int page = 0, id = 0, x = 0, y = 0, w = 0, h = 0;
+              uint32_t color = kCard;
+          };
+          struct Key {
+              lv_obj_t* box = nullptr;
+              lv_obj_t* lbl = nullptr;
+              int x = 0, y = 0, w = 0, h = 0;
+              int row = 0, col = 0;   // position in the layer tables
+              int kind = 0;           // 0 character key, otherwise a KeyCode
+          };
+
+          struct Slider {
+              lv_obj_t* fill = nullptr;
+              lv_obj_t* knob = nullptr;
+              lv_obj_t* val = nullptr;
+              int yc = 0;
+              int value = 0;
+          };
+
+          struct G {
+              lv_obj_t* root = nullptr;
+              lv_obj_t* pg[kPages] = {};
+              bool visible = false;
+              int page = kMain;
+              Slider vol, br;
+              int drag = 0;                // 0 none, 1 volume, 2 brightness
+              int last_sent = -1;
+              lv_obj_t* wifi_btn_lbl = nullptr;
+              lv_obj_t* empty_lbl = nullptr;
+              lv_obj_t* status_lbl = nullptr;
+              lv_obj_t* tit_add = nullptr;
+              std::vector<Btn> btns;
+              std::vector<Key> keys;
+              int pressed_btn = -1;        // index in btns
+              int pressed_key = -1;
+              panel_ui::Info info;
+              // add-network page
+              std::string ssid, pass;
+              int focus = 0;               // 0 ssid, 1 password
+              bool show_pass = false;
+              bool shift = false;
+              bool sym = false;
+              lv_obj_t* f_ssid = nullptr;
+              lv_obj_t* f_pass = nullptr;
+              lv_obj_t* f_ssid_lbl = nullptr;
+              lv_obj_t* f_pass_lbl = nullptr;
+          };
+          G g;
+
+          lv_obj_t* Box(lv_obj_t* parent, int x, int y, int w, int h, int radius, uint32_t color) {
+              lv_obj_t* o = lv_obj_create(parent);
+              lv_obj_set_size(o, w, h);
+              lv_obj_set_pos(o, x, y);
+              lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+              lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+              lv_obj_set_style_border_width(o, 0, 0);
+              lv_obj_set_style_pad_all(o, 0, 0);
+              lv_obj_set_style_radius(o, radius, 0);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+              return o;
+          }
+
+          lv_obj_t* Plain(lv_obj_t* parent, int x, int y, int w, int h) {
+              lv_obj_t* o = Box(parent, x, y, w, h, 0, 0);
+              lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+              return o;
+          }
+
+          lv_obj_t* Text(lv_obj_t* parent, const lv_font_t* font, uint32_t color, int x, int y, int w, lv_text_align_t al,
+                         const char* s) {
+              lv_obj_t* l = lv_label_create(parent);
+              lv_obj_set_style_text_font(l, font, 0);
+              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+              lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+              lv_obj_set_width(l, w);
+              lv_obj_set_style_text_align(l, al, 0);
+              lv_obj_set_pos(l, x, y);
+              lv_label_set_text(l, s);
+              return l;
+          }
+
+          int AddBtn(int page, int id, int x, int y, int w, int h, const char* text, uint32_t color, const lv_font_t* font,
+                     uint32_t tcolor = 0xFFFFFF) {
+              Btn b;
+              b.page = page;
+              b.id = id;
+              b.x = x;
+              b.y = y;
+              b.w = w;
+              b.h = h;
+              b.color = color;
+              b.box = Box(g.pg[page], x, y, w, h, 10, color);
+              b.lbl = lv_label_create(b.box);
+              lv_obj_set_style_text_font(b.lbl, font, 0);
+              lv_obj_set_style_text_color(b.lbl, lv_color_hex(tcolor), 0);
+              lv_label_set_long_mode(b.lbl, LV_LABEL_LONG_CLIP);
+              lv_obj_set_width(b.lbl, w - 4);
+              lv_obj_set_style_text_align(b.lbl, LV_TEXT_ALIGN_CENTER, 0);
+              lv_label_set_text(b.lbl, text);
+              lv_obj_align(b.lbl, LV_ALIGN_CENTER, 0, 0);
+              g.btns.push_back(b);
+              return static_cast<int>(g.btns.size()) - 1;
+          }
+
+          Btn* FindBtn(int id) {
+              for (auto& b : g.btns) {
+                  if (b.id == id) {
+                      return &b;
+                  }
+              }
+              return nullptr;
+          }
+
+          int ValueFromX(int x, int lo) {
+              int v = (x - kTrackX0) * 100 / (kTrackX1 - kTrackX0);
+              if (v < lo) {
+                  v = lo;
+              }
+              if (v > 100) {
+                  v = 100;
+              }
+              return v;
+          }
+
+          void SetSlider(Slider& s, int v) {
+              if (s.fill == nullptr) {
+                  return;
+              }
+              if (v < 0) {
+                  v = 0;
+              }
+              if (v > 100) {
+                  v = 100;
+              }
+              s.value = v;
+              const int w = (kTrackX1 - kTrackX0) * v / 100;
+              lv_obj_set_width(s.fill, w < 4 ? 4 : w);
+              lv_obj_set_pos(s.knob, kTrackX0 + w - 13, s.yc - 13);
+              char b[8];
+              snprintf(b, sizeof(b), "%d%%", v);
+              lv_label_set_text(s.val, b);
+          }
+
+          Slider MakeSlider(lv_obj_t* parent, const char* name, int yc, uint32_t color) {
+              Slider s;
+              s.yc = yc;
+              Text(parent, &music_font_cur, 0xFFFFFF, 70, yc - 34, 120, LV_TEXT_ALIGN_LEFT, name);
+              s.val = Text(parent, &music_font_cur, color, 200, yc - 34, 90, LV_TEXT_ALIGN_RIGHT, "0%");
+              Box(parent, kTrackX0, yc - 5, kTrackX1 - kTrackX0, 10, 5, 0x1B2A46);
+              s.fill = Box(parent, kTrackX0, yc - 5, 4, 10, 5, color);
+              s.knob = Box(parent, kTrackX0 - 13, yc - 13, 26, 26, 13, 0xFFFFFF);
+              return s;
+          }
+
+          // ---- keyboard ----
+          const char* const kRowsLower[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+          const char* const kRowsUpper[3] = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+          const char* const kRowsSym[3] = {"@#$_&-+()/", "*\":;!?.,'", "%~=<>[]"};
+
+          // The letter tables have 3 rows: keyboard row 1..3 use table rows 0..2, row 0 is the digits, row 4 the space bar.
+          char CharOfKey(const Key& k) {
+              if (k.row == 4) {
+                  return ' ';
+              }
+              if (k.row == 0) {
+                  return "1234567890"[k.col];
+              }
+              const char* const* t = g.sym ? kRowsSym : (g.shift ? kRowsUpper : kRowsLower);
+              const char* r = t[k.row - 1];
+              return k.col < static_cast<int>(strlen(r)) ? r[k.col] : ' ';
+          }
+
+          void RefreshKeys() {
+              for (auto& k : g.keys) {
+                  char b[8] = {0};
+                  if (k.kind == 0) {
+                      b[0] = k.row == 4 ? 0 : CharOfKey(k);
+                  } else if (k.kind == kKeyShift) {
+                      snprintf(b, sizeof(b), "%s", g.sym ? "" : (g.shift ? "ABC" : "abc"));
+                  } else if (k.kind == kKeyDel) {
+                      snprintf(b, sizeof(b), "Xóa");
+                  } else if (k.kind == kKeySym) {
+                      snprintf(b, sizeof(b), "%s", g.sym ? "abc" : "123");
+                  } else if (k.kind == kKeyOk) {
+                      snprintf(b, sizeof(b), "Xong");
+                  }
+                  lv_label_set_text(k.lbl, b);
+              }
+          }
+
+          void AddKey(int x, int y, int w, int h, int row, int col, int kind, uint32_t color) {
+              Key k;
+              k.x = x;
+              k.y = y;
+              k.w = w;
+              k.h = h;
+              k.row = row;
+              k.col = col;
+              k.kind = kind;
+              k.box = Box(g.pg[kAdd], x + 1, y + 1, w - 2, h - 2, 6, color);
+              k.lbl = lv_label_create(k.box);
+              lv_obj_set_style_text_font(k.lbl, &music_font_cur, 0);
+              lv_obj_set_style_text_color(k.lbl, lv_color_hex(0xFFFFFF), 0);
+              lv_label_set_text(k.lbl, "");
+              lv_obj_align(k.lbl, LV_ALIGN_CENTER, 0, 0);
+              g.keys.push_back(k);
+          }
+
+          void BuildKeyboard() {
+              constexpr int x0 = 30, kw = 30, kh = 28;
+              const int y0 = 130;
+              for (int c = 0; c < 10; ++c) {
+                  AddKey(x0 + c * kw, y0, kw, kh, 0, c, 0, kCard);
+              }
+              for (int c = 0; c < 10; ++c) {
+                  AddKey(x0 + c * kw, y0 + kh + 2, kw, kh, 1, c, 0, kCard);
+              }
+              for (int c = 0; c < 9; ++c) {
+                  AddKey(x0 + 15 + c * kw, y0 + 2 * (kh + 2), kw, kh, 2, c, 0, kCard);
+              }
+              AddKey(x0, y0 + 3 * (kh + 2), 45, kh, 3, 0, kKeyShift, 0x16365F);
+              for (int c = 0; c < 7; ++c) {
+                  AddKey(x0 + 45 + c * kw, y0 + 3 * (kh + 2), kw, kh, 3, c, 0, kCard);
+              }
+              AddKey(x0 + 45 + 7 * kw, y0 + 3 * (kh + 2), 45, kh, 3, 0, kKeyDel, 0x16365F);
+              AddKey(x0, y0 + 4 * (kh + 2), 60, kh, 4, 0, kKeySym, 0x16365F);
+              AddKey(x0 + 60, y0 + 4 * (kh + 2), 180, kh, 4, 0, 0, kCard);   // space bar (kind 0 with row 4)
+              AddKey(x0 + 240, y0 + 4 * (kh + 2), 60, kh, 4, 0, kKeyOk, 0x1B7A3E);
+              RefreshKeys();
+          }
+
+          void RefreshField() {
+              auto show = [](lv_obj_t* lbl, const std::string& s, bool secret, const char* hint) {
+                  std::string t = s;
+                  if (secret) {
+                      t.assign(s.size(), '*');
+                  }
+                  if (t.empty()) {
+                      lv_obj_set_style_text_color(lbl, lv_color_hex(kGrey), 0);
+                      lv_label_set_text(lbl, hint);
+                      return;
+                  }
+                  if (t.size() > 22) {
+                      t = t.substr(t.size() - 22);
+                  }
+                  lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+                  lv_label_set_text(lbl, t.c_str());
+              };
+              show(g.f_ssid_lbl, g.ssid, false, "Tên Wi-Fi");
+              show(g.f_pass_lbl, g.pass, !g.show_pass, "Mật khẩu");
+              lv_obj_set_style_border_width(g.f_ssid, 2, 0);
+              lv_obj_set_style_border_width(g.f_pass, 2, 0);
+              lv_obj_set_style_border_color(g.f_ssid, lv_color_hex(g.focus == 0 ? kCyan : kCard), 0);
+              lv_obj_set_style_border_color(g.f_pass, lv_color_hex(g.focus == 1 ? kCyan : kCard), 0);
+              Btn* sh = FindBtn(kBtnShow);
+              if (sh != nullptr) {
+                  lv_label_set_text(sh->lbl, g.show_pass ? "Ẩn" : "Hiện");
+              }
+          }
+
+          void SetPageInternal(int p) {
+              g.page = p;
+              for (int i = 0; i < kPages; ++i) {
+                  if (g.pg[i] != nullptr) {
+                      if (i == p) {
+                          lv_obj_remove_flag(g.pg[i], LV_OBJ_FLAG_HIDDEN);
+                      } else {
+                          lv_obj_add_flag(g.pg[i], LV_OBJ_FLAG_HIDDEN);
+                      }
+                  }
+              }
+              g.drag = 0;
+              g.pressed_btn = -1;
+              g.pressed_key = -1;
+              if (p == kAdd) {
+                  RefreshField();
+                  RefreshKeys();
+              }
+          }
+
+          void Build(int w, int h) {
+              g.root = lv_obj_create(lv_layer_top());
+              lv_obj_set_size(g.root, w, h);
+              lv_obj_set_pos(g.root, 0, 0);
+              lv_obj_set_style_bg_color(g.root, lv_color_hex(kBg), 0);
+              lv_obj_set_style_bg_opa(g.root, LV_OPA_COVER, 0);
+              lv_obj_set_style_border_width(g.root, 0, 0);
+              lv_obj_set_style_radius(g.root, 0, 0);
+              lv_obj_set_style_pad_all(g.root, 0, 0);
+              lv_obj_remove_flag(g.root, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(g.root, LV_OBJ_FLAG_CLICKABLE);
+              for (int i = 0; i < kPages; ++i) {
+                  g.pg[i] = Plain(g.root, 0, 0, w, h);
+              }
+
+              // ---- main page
+              {
+                  lv_obj_t* p = g.pg[kMain];
+                  Box(p, 155, 12, 50, 5, 3, 0x4A5A78);
+                  Text(p, &music_font_cur, kCyan, 80, 28, 200, LV_TEXT_ALIGN_CENTER, "Cài đặt nhanh");
+                  g.vol = MakeSlider(p, "Âm lượng", 98, kCyan);
+                  g.br = MakeSlider(p, "Độ sáng", 168, kYellow);
+                  const int b = AddBtn(kMain, kBtnWifi, 62, 204, 236, 42, "", kCard, &music_font_cur);
+                  g.wifi_btn_lbl = g.btns[b].lbl;
+                  lv_obj_set_style_text_align(g.wifi_btn_lbl, LV_TEXT_ALIGN_LEFT, 0);
+                  lv_obj_align(g.wifi_btn_lbl, LV_ALIGN_LEFT_MID, 8, 0);
+                  AddBtn(kMain, kBtnClose, 120, 262, 120, 38, "Đóng", 0x16365F, &music_font_cur);
+              }
+              // ---- Wi-Fi page
+              {
+                  lv_obj_t* p = g.pg[kWifi];
+                  Box(p, 155, 12, 50, 5, 3, 0x4A5A78);
+                  Text(p, &music_font_cur, kCyan, 80, 28, 200, LV_TEXT_ALIGN_CENTER, "Mạng Wi-Fi đã lưu");
+                  for (int i = 0; i < 4; ++i) {
+                      AddBtn(kWifi, kBtnRow0 + i, 62, 58 + i * 42, 236, 38, "", kCard, &music_font_cur);
+                  }
+                  g.empty_lbl = Text(p, &music_font_cur, kGrey, 70, 100, 220, LV_TEXT_ALIGN_CENTER, "Chưa có mạng nào");
+                  AddBtn(kWifi, kBtnAdd, 62, 228, 114, 36, "Thêm mạng", 0x1B7A3E, &music_font_cur);
+                  AddBtn(kWifi, kBtnAp, 184, 228, 114, 36, "Cấu hình", 0x16365F, &music_font_cur);
+                  g.status_lbl = Text(p, &music_font_cur, kYellow, 50, 270, 260, LV_TEXT_ALIGN_CENTER, "");
+                  AddBtn(kWifi, kBtnWBack, 130, 296, 100, 32, "Quay lại", 0x16365F, &music_font_cur);
+              }
+              // ---- add-network page
+              {
+                  lv_obj_t* p = g.pg[kAdd];
+                  AddBtn(kAdd, kBtnABack, 96, 20, 66, 30, "Về", 0x16365F, &music_font_cur);
+                  AddBtn(kAdd, kBtnConnect, 198, 20, 66, 30, "Nối", 0x1B7A3E, &music_font_cur);
+                  g.f_ssid = Box(p, 52, 58, 256, 30, 8, 0x0B1A33);
+                  g.f_ssid_lbl = Text(g.f_ssid, &music_font_cur, kGrey, 8, 4, 238, LV_TEXT_ALIGN_LEFT, "");
+                  g.f_pass = Box(p, 52, 92, 198, 30, 8, 0x0B1A33);
+                  g.f_pass_lbl = Text(g.f_pass, &music_font_cur, kGrey, 8, 4, 182, LV_TEXT_ALIGN_LEFT, "");
+                  AddBtn(kAdd, kBtnShow, 256, 92, 52, 30, "Hiện", 0x16365F, &music_font_cur);
+                  BuildKeyboard();
+              }
+              // ---- apps page: round bubbles with a symbol and the name below
+              {
+                  lv_obj_t* p = g.pg[kApps];
+                  Text(p, &music_font_cur, kCyan, 80, 22, 200, LV_TEXT_ALIGN_CENTER, "Ứng dụng");
+                  static const int kPos2[4][2] = {{128, 110}, {232, 110}, {128, 208}, {232, 208}};      // up to 4 apps: 2 x 2
+                  static const int kPos7[7][2] = {{140, 86}, {220, 86}, {100, 174}, {180, 174}, {260, 174}, {140, 262}, {220, 262}};
+                  const bool small = kAppCount <= 4;
+                  const int d = small ? 72 : 64;
+                  for (int i = 0; i < kAppCount && i < 7; ++i) {
+                      const int cx = small ? kPos2[i][0] : kPos7[i][0];
+                      const int cy = small ? kPos2[i][1] : kPos7[i][1];
+                      const int b = AddBtn(kApps, kBtnApp0 + i, cx - d / 2, cy - d / 2, d, d, kAppList[i].glyph, kAppList[i].color,
+                                           &music_font_ico);
+                      lv_obj_set_style_radius(g.btns[b].box, d / 2, 0);
+                      Text(p, &music_font_cur, 0xFFFFFF, cx - 60, cy + d / 2 + 4, 120, LV_TEXT_ALIGN_CENTER, kAppList[i].name);
+                  }
+                  AddBtn(kApps, kBtnAppsClose, 130, 296, 100, 32, "Đóng", 0x16365F, &music_font_cur);
+              }
+              SetPageInternal(kMain);
+              lv_obj_add_flag(g.root, LV_OBJ_FLAG_HIDDEN);
+          }
+
+          void Highlight(int idx, bool on) {
+              if (idx < 0 || idx >= static_cast<int>(g.btns.size())) {
+                  return;
+              }
+              Btn& b = g.btns[idx];
+              if (b.id >= kBtnApp0) {
+                  lv_obj_set_style_bg_opa(b.box, on ? LV_OPA_60 : LV_OPA_COVER, 0);   // app bubbles keep their colour
+                  return;
+              }
+              lv_obj_set_style_bg_color(b.box, lv_color_hex(on ? kCardHi : b.color), 0);
+          }
+
+          void HighlightKey(int idx, bool on) {
+              if (idx < 0 || idx >= static_cast<int>(g.keys.size())) {
+                  return;
+              }
+              Key& k = g.keys[idx];
+              uint32_t base = k.kind == 0 ? kCard : (k.kind == kKeyOk ? 0x1B7A3E : 0x16365F);
+              lv_obj_set_style_bg_color(k.box, lv_color_hex(on ? kCardHi : base), 0);
+          }
+
+          int HitBtn(int x, int y) {
+              for (size_t i = 0; i < g.btns.size(); ++i) {
+                  const Btn& b = g.btns[i];
+                  if (b.page != g.page) {
+                      continue;
+                  }
+                  if (g.page == kWifi && b.id >= kBtnRow0 && b.id <= kBtnRow3 && (b.id - kBtnRow0) >= g.info.saved_n) {
+                      continue;
+                  }
+                  if (x >= b.x - 3 && x < b.x + b.w + 3 && y >= b.y - 3 && y < b.y + b.h + 3) {
+                      return static_cast<int>(i);
+                  }
+              }
+              return -1;
+          }
+
+          int HitKey(int x, int y) {
+              for (size_t i = 0; i < g.keys.size(); ++i) {
+                  const Key& k = g.keys[i];
+                  if (x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h) {
+                      return static_cast<int>(i);
+                  }
+              }
+              return -1;
+          }
+
+          void Activate(int id, panel_ui::Event& ev) {
+              switch (id) {
+                  case kBtnWifi:
+                      SetPageInternal(kWifi);
+                      break;
+                  case kBtnClose:
+                  case kBtnAppsClose:
+                      ev.type = panel_ui::kClose;
+                      break;
+                  case kBtnRow0:
+                  case kBtnRow1:
+                  case kBtnRow2:
+                  case kBtnRow3:
+                      ev.type = panel_ui::kUseSaved;
+                      ev.value = id - kBtnRow0;
+                      break;
+                  case kBtnAdd:
+                      g.ssid.clear();
+                      g.pass.clear();
+                      g.focus = 0;
+                      g.show_pass = false;
+                      g.shift = false;
+                      g.sym = false;
+                      SetPageInternal(kAdd);
+                      break;
+                  case kBtnAp:
+                      ev.type = panel_ui::kConfigAp;
+                      break;
+                  case kBtnWBack:
+                      SetPageInternal(kMain);
+                      break;
+                  case kBtnABack:
+                      SetPageInternal(kWifi);
+                      break;
+                  case kBtnConnect:
+                      if (!g.ssid.empty()) {
+                          ev.type = panel_ui::kAddNet;
+                          snprintf(ev.ssid, sizeof(ev.ssid), "%s", g.ssid.c_str());
+                          snprintf(ev.pass, sizeof(ev.pass), "%s", g.pass.c_str());
+                          SetPageInternal(kWifi);
+                      }
+                      break;
+                  case kBtnShow:
+                      g.show_pass = !g.show_pass;
+                      RefreshField();
+                      break;
+                  default:
+                      if (id >= kBtnApp0 && id < kBtnApp0 + kAppCount) {
+                          if (id - kBtnApp0 == kAppSettings) {
+                              SetPageInternal(kMain);
+                          } else {
+                              ev.type = panel_ui::kLaunch;
+                              ev.value = id - kBtnApp0;
+                          }
+                      }
+                      break;
+              }
+          }
+
+          void TypeKey(const Key& k, panel_ui::Event& ev) {
+              std::string& f = g.focus == 0 ? g.ssid : g.pass;
+              const size_t cap = g.focus == 0 ? 32 : 63;
+              if (k.kind == kKeyShift) {
+                  if (!g.sym) {
+                      g.shift = !g.shift;
+                  }
+              } else if (k.kind == kKeySym) {
+                  g.sym = !g.sym;
+                  g.shift = false;
+              } else if (k.kind == kKeyDel) {
+                  if (!f.empty()) {
+                      f.pop_back();
+                  }
+              } else if (k.kind == kKeyOk) {
+                  if (g.focus == 0) {
+                      g.focus = 1;   // next: the password
+                  } else {
+                      Activate(kBtnConnect, ev);
+                      return;
+                  }
+              } else {
+                  if (f.size() < cap) {
+                      f.push_back(CharOfKey(k));
+                  }
+                  if (g.shift && !g.sym) {
+                      g.shift = false;   // one capital letter at a time
+                  }
+              }
+              RefreshKeys();
+              RefreshField();
+          }
+
+          }  // namespace
+
+          namespace panel_ui {
+
+          void Show(int width, int height) {
+              if (g.root == nullptr) {
+                  Build(width, height);
+              }
+              SetPageInternal(kMain);
+              lv_obj_remove_flag(g.root, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(g.root);
+              lv_obj_invalidate(g.root);
+              g.visible = true;
+          }
+
+          void Hide() {
+              g.visible = false;
+              if (g.root != nullptr) {
+                  lv_obj_add_flag(g.root, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          bool Visible() { return g.visible; }
+
+          void SetPage(int page) {
+              if (g.root != nullptr) {
+                  SetPageInternal(page);
+              }
+          }
+
+          void TestType(const char* ssid, const char* pass) {
+              g.ssid = ssid;
+              g.pass = pass;
+              g.focus = 1;
+              if (g.root != nullptr) {
+                  RefreshField();
+              }
+          }
+
+          void Update(const Info& info) {
+              if (g.root == nullptr || !g.visible) {
+                  return;
+              }
+              g.info = info;
+              if (g.drag != 1) {
+                  SetSlider(g.vol, info.volume);
+              }
+              if (g.drag != 2) {
+                  SetSlider(g.br, info.brightness);
+              }
+              char b[64];
+              snprintf(b, sizeof(b), "Wi-Fi: %s", info.wifi_ok && info.ssid[0] ? info.ssid : "chưa kết nối");
+              lv_label_set_text(g.wifi_btn_lbl, b);
+              lv_obj_set_style_text_color(g.wifi_btn_lbl, lv_color_hex(info.wifi_ok ? kGreen : 0xFFFFFF), 0);
+              for (int i = 0; i < 4; ++i) {
+                  Btn* r = FindBtn(kBtnRow0 + i);
+                  if (r == nullptr) {
+                      continue;
+                  }
+                  if (i < info.saved_n && i < 4) {
+                      lv_obj_remove_flag(r->box, LV_OBJ_FLAG_HIDDEN);
+                      lv_label_set_text(r->lbl, info.saved[i]);
+                      lv_obj_set_style_text_color(r->lbl, lv_color_hex(i == info.cur_idx ? kGreen : 0xFFFFFF), 0);
+                      lv_obj_set_style_border_width(r->box, i == info.cur_idx ? 2 : 0, 0);
+                      lv_obj_set_style_border_color(r->box, lv_color_hex(kGreen), 0);
+                  } else {
+                      lv_obj_add_flag(r->box, LV_OBJ_FLAG_HIDDEN);
+                  }
+              }
+              if (info.saved_n == 0) {
+                  lv_obj_remove_flag(g.empty_lbl, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(g.empty_lbl, LV_OBJ_FLAG_HIDDEN);
+              }
+              lv_label_set_text(g.status_lbl, info.status);
+          }
+
+          bool Touch(int x, int y, int phase, Event& ev) {
+              if (g.root == nullptr || !g.visible) {
+                  return false;
+              }
+              if (phase == 0) {
+                  g.drag = 0;
+                  g.pressed_btn = -1;
+                  g.pressed_key = -1;
+                  if (g.page == kMain) {
+                      if (y >= g.vol.yc - 24 && y <= g.vol.yc + 24 && x >= kTrackX0 - 20 && x <= kTrackX1 + 20) {
+                          g.drag = 1;
+                      } else if (y >= g.br.yc - 24 && y <= g.br.yc + 24 && x >= kTrackX0 - 20 && x <= kTrackX1 + 20) {
+                          g.drag = 2;
+                      }
+                      if (g.drag != 0) {
+                          phase = 1;   // jump the slider to the finger straight away
+                      }
+                  } else if (g.page == kAdd) {
+                      const int k = HitKey(x, y);
+                      if (k >= 0) {
+                          g.pressed_key = k;
+                          HighlightKey(k, true);
+                          TypeKey(g.keys[k], ev);
+                          return true;
+                      }
+                      if (x >= 52 && x < 308 && y >= 58 && y < 88) {
+                          g.focus = 0;
+                          RefreshField();
+                          return true;
+                      }
+                      if (x >= 52 && x < 250 && y >= 92 && y < 122) {
+                          g.focus = 1;
+                          RefreshField();
+                          return true;
+                      }
+                  }
+                  if (g.drag == 0) {
+                      g.pressed_btn = HitBtn(x, y);
+                      Highlight(g.pressed_btn, true);
+                      return true;
+                  }
+              }
+              if (phase == 1) {
+                  if (g.drag == 1) {
+                      const int v = ValueFromX(x, 0);
+                      SetSlider(g.vol, v);
+                      if (v != g.last_sent) {
+                          g.last_sent = v;
+                          ev.type = kVolume;
+                          ev.value = v;
+                      }
+                  } else if (g.drag == 2) {
+                      const int v = ValueFromX(x, 5);
+                      SetSlider(g.br, v);
+                      if (v != g.last_sent) {
+                          g.last_sent = v;
+                          ev.type = kBright;
+                          ev.value = v;
+                      }
+                  }
+                  return true;
+              }
+              // release
+              if (g.pressed_key >= 0) {
+                  HighlightKey(g.pressed_key, false);
+                  g.pressed_key = -1;
+                  return true;
+              }
+              if (g.drag == 2) {
+                  ev.type = kBrightDone;
+                  ev.value = g.br.value < 5 ? 5 : g.br.value;
+              } else if (g.drag == 1) {
+                  ev.type = kVolume;
+                  ev.value = g.vol.value;
+              }
+              g.drag = 0;
+              g.last_sent = -1;
+              if (g.pressed_btn >= 0) {
+                  Highlight(g.pressed_btn, false);
+                  const int now = HitBtn(x, y);
+                  if (now == g.pressed_btn) {
+                      Activate(g.btns[now].id, ev);
+                  }
+                  g.pressed_btn = -1;
+              }
+              return true;
+          }
+
+          }  // namespace panel_ui
           """, encoding="utf-8")
 
           (main / "idle_hub.h").write_text(r"""#pragma once
@@ -5311,6 +6484,9 @@ jobs:
           namespace idle_hub {
           void Tick();       // called once per second from the main loop; starts the tasks on the first call
           bool Visible();    // the idle screen is up
+          void SetIdleBrightness(int percent);          // 5..100, saved; applied at once while the idle screen is up (default 40)
+          bool PanelTouch(int x, int y, int phase);     // touch task: swipe down from the top opens the quick-settings panel
+          bool EnterWifiConfig();                        // open the Wi-Fi configuration hotspot (192.168.4.1) in a moment
           }  // namespace idle_hub
           """, encoding="utf-8")
 
@@ -5327,17 +6503,26 @@ jobs:
           #include <esp_log.h>
           #include <esp_timer.h>
           #include <freertos/FreeRTOS.h>
+          #include <freertos/queue.h>
           #include <freertos/task.h>
 
           #include "application.h"
           #include "audio/music_media.h"
           #include "audio/nav_config.h"
           #include "audio/server_addr.h"
+          #include "audio_codec.h"
+          #include "backlight.h"
           #include "board.h"
           #include "device_state.h"
           #include "display/display.h"
           #include "display/idle_ui.h"
+          #include "display/panel_ui.h"
+          #include "settings.h"
+          #include "wifi_board.h"
           #include "nav_hub.h"
+          #include "lunar.h"
+          #include <ssid_manager.h>
+          #include <wifi_manager.h>
 
           #define TAG "IdleHub"
 
@@ -5346,6 +6531,9 @@ jobs:
 
           constexpr int kChatIdleMs = 7000;        // a chat without any conversation for this long is closed, noise or not
           constexpr int kShowAfterIdleMs = 800;    // quiet time before the idle screen comes up
+          constexpr int kIdleBrightDefault = 40;   // backlight percent while the idle screen is up
+          constexpr int kPanelTimeoutMs = 30000;   // the quick-settings panel closes after this long without a touch
+          constexpr int kConnectWaitMs = 25000;    // how long a Wi-Fi switch may take before it is reported as failed
 
           std::atomic<bool> g_visible{false};
           std::mutex g_mu;
@@ -5390,7 +6578,7 @@ jobs:
               static const Map kMap[] = {{"sun", idle_ui::kSun},       {"moon", idle_ui::kMoon},       {"pcloud", idle_ui::kPartly},
                                          {"pcloud_n", idle_ui::kPartlyNight}, {"cloud", idle_ui::kCloud}, {"fog", idle_ui::kFog},
                                          {"drizzle", idle_ui::kDrizzle}, {"rain", idle_ui::kRain},     {"storm", idle_ui::kStorm},
-                                         {"snow", idle_ui::kSnow}};
+                                         {"snow", idle_ui::kSnow},   {"overcast", idle_ui::kOvercast}};
               for (const auto& m : kMap) {
                   if (strcmp(s, m.name) == 0) {
                       return m.icon;
@@ -5499,6 +6687,69 @@ jobs:
               return false;
           }
 
+          // ---- holidays: days left until the next one ----
+          struct Holiday {
+              int day, month;      // date (solar, or lunar when `lunar`)
+              bool lunar;
+              const char* name;
+          };
+          const Holiday kHolidays[] = {
+              {1, 1, false, "Tết Dương lịch"},    {1, 1, true, "Tết Nguyên Đán"},      {10, 3, true, "Giỗ Tổ Hùng Vương"},
+              {30, 4, false, "Giải phóng 30/4"},  {1, 5, false, "Quốc tế Lao động"},   {2, 9, false, "Quốc khánh"},
+          };
+
+          // next holiday on or after the given day; returns the number of days and its name
+          bool NextHoliday(int d, int m, int y, int& days, const char*& name) {
+              const int today = lunar::JdFromDate(d, m, y);
+              int best = 1 << 30;
+              const char* best_name = nullptr;
+              for (const auto& h : kHolidays) {   // solar holidays: this year or the next
+                  if (h.lunar) {
+                      continue;
+                  }
+                  int jd = lunar::JdFromDate(h.day, h.month, y);
+                  if (jd < today) {
+                      jd = lunar::JdFromDate(h.day, h.month, y + 1);
+                  }
+                  if (jd < best) {
+                      best = jd;
+                      best_name = h.name;
+                  }
+              }
+              // lunar holidays: look day by day, but never further than the nearest solar one
+              for (int jd = today; jd < best; ++jd) {
+                  int dd, mm, yy, ld, lm, ly;
+                  bool leap;
+                  lunar::JdToDate(jd, dd, mm, yy);
+                  lunar::SolarToLunar(dd, mm, yy, ld, lm, leap, ly);
+                  if (leap) {
+                      continue;
+                  }
+                  for (const auto& h : kHolidays) {
+                      if (h.lunar && h.day == ld && h.month == lm) {
+                          best = jd;
+                          best_name = h.name;
+                          break;
+                      }
+                  }
+              }
+              if (best_name == nullptr) {
+                  return false;
+              }
+              days = best - today;
+              name = best_name;
+              return true;
+          }
+
+          struct DayInfo {
+              int jd = 0;
+              int lunar_day = 0, lunar_month = 0;
+              bool leap = false;
+              int count_days = -1;
+              char event[40] = {};
+          };
+          DayInfo g_day;   // only used from the view task
+
           void BuildState(idle_ui::State& st) {
               int64_t sec = 0;
               st.time_ok = LocalNow(sec);
@@ -5509,10 +6760,43 @@ jobs:
                   st.hh = tmv.tm_hour;
                   st.mm = tmv.tm_min;
                   st.ss = tmv.tm_sec;
-                  st.wday = tmv.tm_wday;
                   st.day = tmv.tm_mday;
                   st.month = tmv.tm_mon + 1;
                   st.year = tmv.tm_year + 1900;
+                  const int jd = lunar::JdFromDate(st.day, st.month, st.year);
+                  if (jd != g_day.jd) {   // once a day
+                      DayInfo di;
+                      di.jd = jd;
+                      int ly;
+                      lunar::SolarToLunar(st.day, st.month, st.year, di.lunar_day, di.lunar_month, di.leap, ly);
+                      int days = 0;
+                      const char* name = nullptr;
+                      if (NextHoliday(st.day, st.month, st.year, days, name)) {
+                          di.count_days = days;
+                          strncpy(di.event, name, sizeof(di.event) - 1);
+                      }
+                      g_day = di;
+                  }
+                  st.lunar_day = g_day.lunar_day;
+                  st.lunar_month = g_day.lunar_month;
+                  st.lunar_leap = g_day.leap;
+                  st.count_days = g_day.count_days;
+                  strncpy(st.event, g_day.event, sizeof(st.event) - 1);
+              }
+              // battery and Wi-Fi
+              {
+                  int level = 0;
+                  bool charging = false, discharging = false;
+                  if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
+                      st.batt = level < 0 ? 0 : (level > 100 ? 100 : level);
+                      st.charging = charging;
+                  }
+                  auto& wifi = WifiManager::GetInstance();
+                  st.wifi_ok = wifi.IsConnected();
+                  if (st.wifi_ok) {
+                      const int rssi = wifi.GetRssi();
+                      st.wifi_bars = rssi >= -60 ? 3 : (rssi >= -72 ? 2 : 1);
+                  }
               }
               std::lock_guard<std::mutex> g(g_mu);
               st.wx_ok = g_wx.ok;
@@ -5524,9 +6808,212 @@ jobs:
               strncpy(st.city, g_wx.city, sizeof(st.city) - 1);
           }
 
+          // ---- backlight of the idle screen: 40 % unless the user changed it (panel slider or a voice command)
+          int IdleBrightness() {
+              Settings s("display");
+              int v = s.GetInt("idle_bright", kIdleBrightDefault);
+              return std::max(5, std::min(100, v));
+          }
+
+          void ApplyIdleBrightness() {
+              auto* bl = Board::GetInstance().GetBacklight();
+              if (bl != nullptr && !music_media::ScreenOff().load()) {
+                  bl->SetBrightness(static_cast<uint8_t>(IdleBrightness()));
+              }
+          }
+
+          // ---- quick-settings panel: touches come from the touch task, everything else runs in the view task
+          struct TouchMsg {
+              int16_t x;
+              int16_t y;
+              int8_t kind;   // 0 press, 1 move, 2 release, 3 open the panel
+          };
+          QueueHandle_t g_touch_q = nullptr;
+          std::atomic<bool> g_panel{false};
+          std::atomic<int64_t> g_panel_touch_ms{0};
+          std::string g_status;               // guarded by g_mu
+          std::string g_conn_ssid;            // network a switch is waiting for (guarded by g_mu)
+          int64_t g_conn_start_ms = 0;
+
+          void FillPanelInfo(panel_ui::Info& in) {
+              auto& board = Board::GetInstance();
+              auto* codec = board.GetAudioCodec();
+              in.volume = codec != nullptr ? codec->output_volume() : 0;
+              auto* bl = board.GetBacklight();
+              in.brightness = bl != nullptr ? bl->brightness() : 0;
+              auto& wifi = WifiManager::GetInstance();
+              in.wifi_ok = wifi.IsConnected();
+              std::string cur;
+              if (in.wifi_ok) {
+                  cur = wifi.GetSsid();
+                  snprintf(in.ssid, sizeof(in.ssid), "%s", cur.c_str());
+              }
+              const auto& list = SsidManager::GetInstance().GetSsidList();
+              in.saved_n = static_cast<int>(std::min<size_t>(list.size(), 4));
+              in.cur_idx = -1;
+              for (int i = 0; i < in.saved_n; ++i) {
+                  snprintf(in.saved[i], sizeof(in.saved[i]), "%s", list[i].ssid.c_str());
+                  if (in.wifi_ok && list[i].ssid == cur) {
+                      in.cur_idx = i;
+                  }
+              }
+              std::lock_guard<std::mutex> g(g_mu);
+              snprintf(in.status, sizeof(in.status), "%s", g_status.c_str());
+          }
+
+          void ClosePanel() {
+              if (g_panel.exchange(false)) {
+                  Board::GetInstance().GetDisplay()->HidePanel();
+              }
+          }
+
+          void ConnectNetwork(const std::string& ssid) {
+              {
+                  std::lock_guard<std::mutex> g(g_mu);
+                  g_conn_ssid = ssid;
+                  g_conn_start_ms = esp_timer_get_time() / 1000;
+                  g_status = "Đang kết nối...";
+              }
+              auto& wifi = WifiManager::GetInstance();
+              wifi.StopStation();
+              wifi.StartStation();
+          }
+
+          // A tile of the apps page was chosen. Chat, navigation and music are voice driven: the tile opens the chat unless the
+          // application is already on screen (a route being followed, music playing) or a conversation is already going on.
+          void LaunchApp(int app) {
+              auto& a = Application::GetInstance();
+              const bool idle = a.GetDeviceState() == kDeviceStateIdle;
+              bool start_chat = idle;
+              if (app == 1 && nav_hub::Active()) {
+                  start_chat = false;   // the map comes back by itself
+              }
+              if (app == 2 && music_media::Sess().active) {
+                  start_chat = false;   // the music screen is under the panel
+              }
+              ClosePanel();
+              if (start_chat) {
+                  a.TouchChat();
+              }
+          }
+
+          void HandleEvent(const panel_ui::Event& ev) {
+              auto& board = Board::GetInstance();
+              switch (ev.type) {
+                  case panel_ui::kVolume: {
+                      auto* codec = board.GetAudioCodec();
+                      if (codec != nullptr) {
+                          codec->SetOutputVolume(ev.value);
+                      }
+                      break;
+                  }
+                  case panel_ui::kBright: {
+                      auto* bl = board.GetBacklight();
+                      if (bl != nullptr) {
+                          bl->SetBrightness(static_cast<uint8_t>(std::max(5, std::min(100, ev.value))));
+                      }
+                      break;
+                  }
+                  case panel_ui::kBrightDone: {
+                      const int v = std::max(5, std::min(100, ev.value));
+                      if (g_visible.load()) {
+                          Settings s("display", true);   // on the clock screen: this is the clock screen brightness
+                          s.SetInt("idle_bright", v);
+                      } else if (auto* bl = board.GetBacklight()) {
+                          bl->SetBrightness(static_cast<uint8_t>(v), true);   // chat / music: the normal brightness
+                      }
+                      break;
+                  }
+                  case panel_ui::kUseSaved: {
+                      auto& mgr = SsidManager::GetInstance();
+                      const auto list = mgr.GetSsidList();
+                      if (ev.value >= 0 && ev.value < static_cast<int>(list.size())) {
+                          const std::string ssid = list[ev.value].ssid;
+                          mgr.SetDefaultSsid(ev.value);
+                          ConnectNetwork(ssid);
+                      }
+                      break;
+                  }
+                  case panel_ui::kAddNet:
+                      if (ev.ssid[0] != 0) {
+                          SsidManager::GetInstance().AddSsid(ev.ssid, ev.pass);
+                          const auto list = SsidManager::GetInstance().GetSsidList();
+                          for (size_t i = 0; i < list.size(); ++i) {
+                              if (list[i].ssid == ev.ssid) {
+                                  SsidManager::GetInstance().SetDefaultSsid(static_cast<int>(i));
+                                  break;
+                              }
+                          }
+                          ConnectNetwork(ev.ssid);
+                      }
+                      break;
+                  case panel_ui::kConfigAp:
+                      ClosePanel();
+                      EnterWifiConfig();
+                      break;
+                  case panel_ui::kLaunch:
+                      LaunchApp(ev.value);
+                      break;
+                  case panel_ui::kClose:
+                      ClosePanel();
+                      break;
+                  default:
+                      break;
+              }
+          }
+
+          void HandleTouch(const TouchMsg& m) {
+              auto* display = Board::GetInstance().GetDisplay();
+              g_panel_touch_ms.store(esp_timer_get_time() / 1000);
+              music_media::ScreenIdleTicks().store(0);
+              if (m.kind == 3 || m.kind == 4) {   // 3 = settings (swipe down), 4 = applications (swipe in from a side edge)
+                  {
+                      std::lock_guard<std::mutex> g(g_mu);
+                      g_status.clear();
+                      g_conn_ssid.clear();
+                  }
+                  display->ShowPanel(m.kind == 4 ? 3 : 0);
+                  panel_ui::Info in;
+                  FillPanelInfo(in);
+                  display->UpdatePanel(in);
+                  return;
+              }
+              panel_ui::Event ev;
+              display->TouchPanel(m.x, m.y, m.kind, ev);
+              HandleEvent(ev);
+          }
+
+          // switch status and periodic refresh of the panel (view task, a few times a second)
+          void PanelTick(int64_t now_ms) {
+              if (!g_panel.load()) {
+                  return;
+              }
+              if (now_ms - g_panel_touch_ms.load() > kPanelTimeoutMs) {
+                  ClosePanel();
+                  return;
+              }
+              {
+                  std::lock_guard<std::mutex> g(g_mu);
+                  if (!g_conn_ssid.empty()) {
+                      auto& wifi = WifiManager::GetInstance();
+                      if (wifi.IsConnected() && wifi.GetSsid() == g_conn_ssid) {
+                          g_status = "Đã kết nối";
+                          g_conn_ssid.clear();
+                      } else if (now_ms - g_conn_start_ms > kConnectWaitMs) {
+                          g_status = "Không kết nối được";
+                          g_conn_ssid.clear();
+                      }
+                  }
+              }
+              panel_ui::Info in;
+              FillPanelInfo(in);
+              Board::GetInstance().GetDisplay()->UpdatePanel(in);
+          }
+
           void DoShow() {
               auto* display = Board::GetInstance().GetDisplay();
               display->ShowIdleScreen();
+              ApplyIdleBrightness();
               idle_ui::State st;
               BuildState(st);
               display->UpdateIdleScreen(st);
@@ -5537,6 +7024,9 @@ jobs:
           void DoHide() {
               g_visible.store(false);
               Board::GetInstance().GetDisplay()->HideIdleScreen();
+              if (auto* bl = Board::GetInstance().GetBacklight()) {
+                  bl->RestoreBrightness();   // back to the normal brightness
+              }
               ESP_LOGI(TAG, "idle screen off");
           }
 
@@ -5547,11 +7037,28 @@ jobs:
               int64_t listen_start = 0;
               int last_ss = -1;
               uint32_t seen_wx = 0;
+              int64_t last_loop_ms = esp_timer_get_time() / 1000;
+              int64_t last_panel_ms = 0;
               for (;;) {
-                  vTaskDelay(pdMS_TO_TICKS(kStepMs));
+                  // wait for a touch for the panel; short waits while the panel is up so sliders follow the finger
+                  TouchMsg tm;
+                  if (xQueueReceive(g_touch_q, &tm, pdMS_TO_TICKS(g_panel.load() ? 30 : kStepMs)) == pdTRUE) {
+                      do {
+                          HandleTouch(tm);
+                      } while (xQueueReceive(g_touch_q, &tm, 0) == pdTRUE);
+                  }
                   auto& app = Application::GetInstance();
                   const DeviceState dev = app.GetDeviceState();
                   const int64_t now_ms = esp_timer_get_time() / 1000;
+                  const int elapsed_ms = static_cast<int>(std::min<int64_t>(now_ms - last_loop_ms, 1000));
+                  last_loop_ms = now_ms;
+                  if (g_panel.load() && (nav_hub::Active() || nav_hub::Visible())) {
+                      ClosePanel();   // the navigation screen takes the display
+                  }
+                  if (g_panel.load() && now_ms - last_panel_ms >= 400) {
+                      last_panel_ms = now_ms;
+                      PanelTick(now_ms);
+                  }
                   auto& sess = music_media::Sess();
                   const bool music = sess.active || sess.resume_pending;
 
@@ -5560,6 +7067,9 @@ jobs:
                       if (!was_listening) {
                           was_listening = true;
                           listen_start = now_ms;
+                      }
+                      if (g_panel.load()) {
+                          listen_start = now_ms;   // the user is busy with the settings panel: do not close the chat
                       }
                       const int64_t act = std::max<int64_t>(listen_start, music_media::ChatActivityMs().load());
                       if (!music && now_ms - act >= kChatIdleMs) {
@@ -5581,7 +7091,7 @@ jobs:
                       last_ss = -1;
                       continue;
                   }
-                  want_ms += kStepMs;
+                  want_ms += elapsed_ms;
                   if (!g_visible.load()) {
                       if (want_ms >= kShowAfterIdleMs) {
                           DoShow();
@@ -5589,6 +7099,9 @@ jobs:
                           seen_wx = 0;
                       }
                       continue;
+                  }
+                  if (music_media::ScreenOff().load() || g_panel.load()) {
+                      continue;   // the backlight is off or the panel covers the clock: do not redraw it
                   }
                   idle_ui::State st;
                   BuildState(st);
@@ -5616,12 +7129,102 @@ jobs:
               if (xTaskCreate(PollTask, "idle_poll", 6144, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the poll task");
               }
-              if (xTaskCreate(ViewTask, "idle_view", 4096, nullptr, 2, nullptr) != pdPASS) {
+              g_touch_q = xQueueCreate(24, sizeof(TouchMsg));
+              if (xTaskCreate(ViewTask, "idle_view", 8192, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the view task");
               }
           }
 
           bool Visible() { return g_visible.load(); }
+
+          void SetIdleBrightness(int percent) {
+              percent = std::max(5, std::min(100, percent));
+              {
+                  Settings s("display", true);
+                  s.SetInt("idle_bright", percent);
+              }
+              if (g_visible.load()) {
+                  ApplyIdleBrightness();
+              }
+          }
+
+          // Called from the touch task: a swipe down from the top edge of the idle screen opens the panel, afterwards every touch
+          // belongs to the panel. Returns true when the touch must not start a chat.
+          bool PanelTouch(int x, int y, int phase) {
+              static int sx = 0, sy = 0;
+              static bool track = false;
+              static int zone = 0;   // where the finger came down: 1 top edge, 2 left edge, 3 right edge
+              if (g_touch_q == nullptr) {
+                  return false;
+              }
+              if (g_panel.load()) {
+                  TouchMsg m{static_cast<int16_t>(x), static_cast<int16_t>(y), static_cast<int8_t>(phase)};
+                  xQueueSend(g_touch_q, &m, 0);
+                  return true;
+              }
+              if (phase == 0) {
+                  // the panel opens over the clock, chat and music screens, never over navigation or during start-up / set-up
+                  const DeviceState dev = Application::GetInstance().GetDeviceState();
+                  const bool ok_state = dev == kDeviceStateIdle || dev == kDeviceStateConnecting || dev == kDeviceStateListening ||
+                                        dev == kDeviceStateSpeaking || dev == kDeviceStateNotifying;
+                  if (!ok_state || nav_hub::Active() || nav_hub::Visible() || music_media::ScreenOff().load()) {
+                      track = false;
+                      return false;
+                  }
+              }
+              if (phase == 0) {
+                  // the side-edge launcher is paused for now: only the top edge starts a gesture
+                  constexpr bool kLauncherSwipe = false;
+                  zone = y <= 90 ? 1 : (kLauncherSwipe ? (x <= 30 ? 2 : (x >= 330 ? 3 : 0)) : 0);
+                  track = zone != 0;
+                  sx = x;
+                  sy = y;
+                  return false;
+              }
+              if (!track) {
+                  return false;
+              }
+              if (phase == 1) {
+                  const int dy = y - sy;
+                  const int dx = x - sx;
+                  const int adx = dx < 0 ? -dx : dx;
+                  int kind = 0;
+                  if (zone == 1 && dy >= 45 && dy > adx) {
+                      kind = 3;   // pulled down from the top: quick settings
+                  } else if ((zone == 2 && dx >= 45) || (zone == 3 && dx <= -45)) {
+                      if (adx > (dy < 0 ? -dy : dy)) {
+                          kind = 4;   // pushed in from a side edge: applications
+                      }
+                  }
+                  if (kind != 0) {
+                      track = false;
+                      g_panel.store(true);
+                      g_panel_touch_ms.store(esp_timer_get_time() / 1000);
+                      TouchMsg m{static_cast<int16_t>(x), static_cast<int16_t>(y), static_cast<int8_t>(kind)};
+                      xQueueSend(g_touch_q, &m, 0);
+                      return true;
+                  }
+              } else {
+                  track = false;
+              }
+              return false;
+          }
+
+          // Lily's "configure Wi-Fi": same as the first-time setup, the device opens its hotspot and the page at 192.168.4.1.
+          bool EnterWifiConfig() {
+              auto& board = Board::GetInstance();
+              if (board.GetBoardType() != "wifi") {
+                  return false;
+              }
+              return xTaskCreate(
+                         [](void*) {
+                             vTaskDelay(pdMS_TO_TICKS(2500));   // let Lily finish her sentence
+                             Application::GetInstance().Schedule(
+                                 []() { static_cast<WifiBoard&>(Board::GetInstance()).EnterWifiConfigMode(); });
+                             vTaskDelete(nullptr);
+                         },
+                         "wifi_cfg_req", 3072, nullptr, 2, nullptr) == pdPASS;
+          }
 
           }  // namespace idle_hub
           """, encoding="utf-8")
@@ -5632,36 +7235,50 @@ jobs:
               '"nav_hub.cc"',
               '"nav_hub.cc"\n'
               '                    "display/idle_ui.cc"\n'
+              '                    "display/panel_ui.cc"\n'
               '                    "idle_hub.cc"\n'
               '                    "display/lvgl_display/music_font_clock.c"\n'
               '                    "display/lvgl_display/music_font_sec.c"\n'
-              '                    "display/lvgl_display/music_font_temp.c"')])
+              '                    "display/lvgl_display/music_font_temp.c"\n'
+              '                    "display/lvgl_display/music_font_cur.c"\n'
+              '                    "display/lvgl_display/music_font_loc.c"\n'
+              '                    "display/lvgl_display/music_font_locr.c"\n'
+              '                    "display/lvgl_display/music_font_ico.c"')])
 
           # ---------------------------------------------------------------- display interface
           edit(main / "display" / "display.h", [
-              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n'),
+              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n#include "panel_ui.h"\n'),
               ("    virtual void HideNavScreen() {}\n",
                "    virtual void HideNavScreen() {}\n"
                "    virtual void ShowIdleScreen() {}\n"
                "    virtual void UpdateIdleScreen(const idle_ui::State& state) {}\n"
-               "    virtual void HideIdleScreen() {}\n")])
+               "    virtual void HideIdleScreen() {}\n"
+               "    virtual void ShowPanel(int page) {}\n"
+               "    virtual void HidePanel() {}\n"
+               "    virtual void UpdatePanel(const panel_ui::Info& info) {}\n"
+               "    virtual bool TouchPanel(int x, int y, int phase, panel_ui::Event& ev) { return false; }\n")])
           edit(main / "display" / "emote_display.h", [(
               "    virtual void HideNavScreen() override;\n",
               "    virtual void HideNavScreen() override;\n"
               "    virtual void ShowIdleScreen() override;\n"
               "    virtual void UpdateIdleScreen(const idle_ui::State& state) override;\n"
-              "    virtual void HideIdleScreen() override;\n")])
+              "    virtual void HideIdleScreen() override;\n"
+              "    virtual void ShowPanel(int page) override;\n"
+              "    virtual void HidePanel() override;\n"
+              "    virtual void UpdatePanel(const panel_ui::Info& info) override;\n"
+              "    virtual bool TouchPanel(int x, int y, int phase, panel_ui::Event& ev) override;\n")])
 
           # ---------------------------------------------------------------- emote display: the idle screen shares the private LVGL display
           edit(main / "display" / "emote_display.cc", [
-              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n'),
+              ('#include "nav_ui.h"\n', '#include "nav_ui.h"\n#include "idle_ui.h"\n#include "panel_ui.h"\n'),
               ("static std::atomic<bool> s_nav_on{false};",
+               "static std::atomic<bool> s_panel_on{false};    // the quick-settings panel is up (over the clock, chat or music screen)\n"
                "static std::atomic<bool> s_idle_on{false};     // the idle screen (clock, date, weather) is up, underneath the others\n"
                "static std::atomic<bool> s_nav_on{false};"),
               ("    if (s_nav_on.load()) {  // the navigation screen keeps the panel\n",
-               "    if (s_nav_on.load() || s_idle_on.load()) {  // the navigation or idle screen keeps the panel\n"),
+               "    if (s_nav_on.load() || s_idle_on.load() || s_panel_on.load()) {  // the navigation, idle or settings screen keeps the panel\n"),
               ("    if (s_music_vis.load()) {  // the music screen is underneath and shows again\n",
-               "    if (s_music_vis.load() || s_idle_on.load()) {  // the music or idle screen is underneath and shows again\n"),
+               "    if (s_music_vis.load() || s_idle_on.load() || s_panel_on.load()) {  // the music or idle screen is underneath and shows again\n"),
               ("void EmoteDisplay::RefreshAll() {",
                r'''void EmoteDisplay::ShowIdleScreen() {
               if (emote_handle_ == nullptr || !EnsureMusicLvgl(panel_, panel_w_, panel_h_)) {
@@ -5692,11 +7309,62 @@ jobs:
               xSemaphoreGiveRecursive(s_lv_mtx);
           }
 
+          void EmoteDisplay::ShowPanel(int page) {
+              if (emote_handle_ == nullptr || !EnsureMusicLvgl(panel_, panel_w_, panel_h_)) {
+                  return;
+              }
+              if (!s_music_mode.load()) {   // over the chat face: take the display from the emote engine
+                  s_music_mode.store(true);
+                  emote_set_anim_visible(emote_handle_, false);
+                  vTaskDelay(pdMS_TO_TICKS(120));
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              panel_ui::Show(panel_w_, panel_h_);
+              panel_ui::SetPage(page);
+              lv_obj_invalidate(lv_screen_active());
+              xSemaphoreGiveRecursive(s_lv_mtx);
+              s_panel_on.store(true);
+              s_lv_run.store(true);
+          }
+
+          void EmoteDisplay::HidePanel() {
+              if (!s_panel_on.exchange(false) || s_lv_mtx == nullptr) {
+                  return;
+              }
+              if (s_music_vis.load() || s_nav_on.load() || s_idle_on.load()) {   // another screen is underneath and stays
+                  xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+                  panel_ui::Hide();
+                  lv_obj_invalidate(lv_screen_active());
+                  xSemaphoreGiveRecursive(s_lv_mtx);
+                  return;
+              }
+              ReleasePanel(emote_handle_, panel_ui::Hide);   // back to the chat face
+          }
+
+          void EmoteDisplay::UpdatePanel(const panel_ui::Info& info) {
+              if (s_lv_mtx == nullptr) {
+                  return;
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              panel_ui::Update(info);
+              xSemaphoreGiveRecursive(s_lv_mtx);
+          }
+
+          bool EmoteDisplay::TouchPanel(int x, int y, int phase, panel_ui::Event& ev) {
+              if (s_lv_mtx == nullptr) {
+                  return false;
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              const bool used = panel_ui::Touch(x, y, phase, ev);
+              xSemaphoreGiveRecursive(s_lv_mtx);
+              return used;
+          }
+
           void EmoteDisplay::HideIdleScreen() {
               if (!s_idle_on.exchange(false)) {
                   return;
               }
-              if (s_music_vis.load() || s_nav_on.load()) {  // another screen owns the panel
+              if (s_music_vis.load() || s_nav_on.load() || s_panel_on.load()) {  // another screen owns the panel
                   xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
                   idle_ui::Hide();
                   xSemaphoreGiveRecursive(s_lv_mtx);
@@ -5717,10 +7385,73 @@ jobs:
               ('#include "nav_hub.h"\n', '#include "nav_hub.h"\n#include "idle_hub.h"\n'),
               ("            nav_hub::Tick();\n", "            nav_hub::Tick();\n            idle_hub::Tick();\n"),
               ("        constexpr int kSleepAfterSec = 30;\n",
-               "        const int kSleepAfterSec = idle_hub::Visible() ? 600 : 30;   // the idle clock stays on for 10 minutes\n"),
+               "        const int kSleepAfterSec = idle_hub::Visible() ? 420 : 30;   // the idle clock stays on for 7 minutes, then the screen goes off\n"),
               ('                    display->SetChatMessage("user", message.c_str());\n',
                '                    display->SetChatMessage("user", message.c_str());\n'
                '                    music_media::ChatActivityMs().store(esp_timer_get_time() / 1000);\n'),
+          ])
+          edit(main / "mcp_server.cc", [
+              ('#include "audio/server_addr.h"\n', '#include "audio/server_addr.h"\n#include "idle_hub.h"\n#include "nav_hub.h"\n'),
+              ("#ifdef HAVE_LVGL\n    auto display = board.GetDisplay();",
+               """    AddTool("self.idle_screen.set_brightness",
+                      "Set the backlight brightness (percent, 5 to 100) of the clock screen that shows while the device is waiting. "
+                      "It is kept until changed again; the default is 40. Use it when the user wants the clock / idle / standby screen "
+                      "brighter or dimmer.",
+                      PropertyList({Property("brightness", kPropertyTypeInteger, 5, 100)}),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          idle_hub::SetIdleBrightness(properties["brightness"].value<int>());
+                          return true;
+                      });
+
+              AddTool("self.nav.set_voice",
+                      "Switch the spoken turn-by-turn navigation guidance on or off. Use it when the user asks to turn off / mute / "
+                      "silence the navigation voice, or to turn it on again. The map screen keeps working; it is kept until changed.",
+                      PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          nav_hub::SetMuted(!properties["enabled"].value<bool>());
+                          return true;
+                      });
+
+              AddTool("self.wifi.enter_config_mode",
+                      "Put the device into Wi-Fi configuration mode, like the first-time setup: it opens its own hotspot and the setup "
+                      "page at 192.168.4.1 where a Wi-Fi network and password can be entered. Use it when the user asks to configure, "
+                      "change or add a Wi-Fi network. Tell the user the device goes offline until a network is saved.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          return idle_hub::EnterWifiConfig();
+                      });
+
+          #ifdef HAVE_LVGL
+              auto display = board.GetDisplay();"""),
+          ])
+          edit(main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc", [
+              ('#include "touch.h"\n', '#include "touch.h"\n#include "idle_hub.h"\n#include "nav_hub.h"\n'),
+              ("                if (touch_event == Cst816s::TOUCH_RELEASE) {\n                    if (app.GetDeviceState() == kDeviceStateStarting) {",
+               "                if (touch_event == Cst816s::TOUCH_RELEASE) {\n                    if (nav_hub::TapMute(s_lx, s_ly)) {\n                        continue;   // tap on the voice button of the navigation screen\n                    }\n                    if (app.GetDeviceState() == kDeviceStateStarting) {"),
+              ("                static bool s_music_touch = false;\n",
+               "                static bool s_music_touch = false;\n"
+               "                static bool s_panel_touch = false;\n"),
+              ("                if (touch_event == Cst816s::TOUCH_PRESS) {\n                    s_music_touch = app.MusicTouch(s_lx, s_ly, 0);\n",
+               """                {
+                              // swipe down from the top of the idle screen opens the quick-settings panel; while it is up it owns the touch
+                              const int ph = touch_event == Cst816s::TOUCH_PRESS ? 0
+                                             : (touch_event == Cst816s::TOUCH_HOLD ? 1
+                                                                                   : (touch_event == Cst816s::TOUCH_RELEASE ? 2 : -1));
+                              if (ph >= 0) {
+                                  if (idle_hub::PanelTouch(s_lx, s_ly, ph)) {
+                                      s_panel_touch = true;
+                                  }
+                                  if (s_panel_touch) {
+                                      if (ph == 2) {
+                                          s_panel_touch = false;
+                                      }
+                                      continue;
+                                  }
+                              }
+                          }
+                          if (touch_event == Cst816s::TOUCH_PRESS) {
+                              s_music_touch = app.MusicTouch(s_lx, s_ly, 0);
+          """),
           ])
           print("idle screen patched OK")
           PYEOF
@@ -5735,5 +7466,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v47-firmware
+          name: echoear-v48-firmware
           path: src/build/merged-binary.bin
