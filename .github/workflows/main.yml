@@ -4840,7 +4840,7 @@ jobs:
         run: |
           # digits fonts for the idle clock (DejaVu Sans Bold)
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
-            -r 0x30-0x3A --size 52 --bpp 4 --no-compress --no-kerning \
+            -r 0x30-0x3A --size 49 --bpp 4 --no-compress --no-kerning \
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_clock -o main/display/lvgl_display/music_font_clock.c
           test -s main/display/lvgl_display/music_font_clock.c
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
@@ -4864,9 +4864,13 @@ jobs:
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_locr -o main/display/lvgl_display/music_font_locr.c
           test -s main/display/lvgl_display/music_font_locr.c
           lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
-            -r 0x263A -r 0x27A4 -r 0x266A -r 0x2699 -r 0x25B6 -r 0x2605 -r 0x2302 --size 36 --bpp 4 --no-compress --no-kerning \
+            -r 0x263A -r 0x27A4 -r 0x266A -r 0x2699 -r 0x25B6 -r 0x2605 -r 0x2302 -r 0x265E --size 36 --bpp 4 --no-compress --no-kerning \
             --format lvgl --lv-include lvgl.h --lv-font-name music_font_ico -o main/display/lvgl_display/music_font_ico.c
           test -s main/display/lvgl_display/music_font_ico.c
+          lv_font_conv --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            -r 0x2654-0x265F --size 24 --bpp 4 --no-compress --no-kerning \
+            --format lvgl --lv-include lvgl.h --lv-font-name music_font_chess -o main/display/lvgl_display/music_font_chess.c
+          test -s main/display/lvgl_display/music_font_chess.c
           python3 -I - <<'PYEOF'
           import pathlib
 
@@ -5118,7 +5122,7 @@ jobs:
 
           constexpr float kPi = 3.14159265f;
           constexpr uint32_t kCyan = 0x00E5FF;
-          constexpr uint32_t kGreenDark = 0x22E05A;   // province name
+          constexpr uint32_t kGreenDark = 0x00D43A;   // province name
           constexpr uint32_t kYellowDark = 0xFFB300;  // lunar date
           constexpr uint32_t kYellow = 0xFFD600;      // days to the holiday
           constexpr uint32_t kLine = 0x1E88E5;
@@ -5534,8 +5538,8 @@ jobs:
               lv_obj_add_event_cb(g.drop, DropDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.hum = MakeLabel(g.screen, &music_font_cur, 0xFFFFFF);
               lv_obj_set_pos(g.hum, 191, 100);
-              g.city = MakeLabel(g.screen, &music_font_locr, kGreenDark);
-              lv_obj_set_style_text_letter_space(g.city, -1, 0);
+              g.city = MakeLabel(g.screen, &music_font_loc, kGreenDark);
+              lv_obj_set_style_text_letter_space(g.city, -2, 0);
               lv_obj_set_width(g.city, 176);
               lv_label_set_long_mode(g.city, LV_LABEL_LONG_SCROLL_CIRCULAR);
               lv_obj_set_pos(g.city, 42, 130);
@@ -5547,7 +5551,7 @@ jobs:
               HLine(g.screen, 42, 158, 276);
 
               // time: HH:MM big, :SS small and cyan on the same baseline
-              lv_obj_t* row = MakeRow(g.screen, (w - 290) / 2, 160, 290, music_font_clock.line_height, 6, LV_FLEX_ALIGN_CENTER);
+              lv_obj_t* row = MakeRow(g.screen, (w - 290) / 2, 167, 290, music_font_clock.line_height, 6, LV_FLEX_ALIGN_CENTER);   // y moved down: the digits had touched the line above
               lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
               g.hm = MakeLabel(row, &music_font_clock, 0xFFFFFF);
               g.sec = MakeLabel(row, &music_font_sec, kCyan);
@@ -5750,10 +5754,11 @@ jobs:
           void Show(int width, int height);   // must be called with the LVGL lock held
           void Hide();
           bool Visible();
+          bool GameActive();                  // a game page is on screen: call Update() every ~30 ms for animation
           void Update(const Info& info);
           // phase: 0 press, 1 move, 2 release. Returns true when the touch was used.
           bool Touch(int x, int y, int phase, Event& ev);
-          void SetPage(int page);             // 0 main, 1 Wi-Fi, 2 add network, 3 apps
+          void SetPage(int page);             // 0 main, 1 Wi-Fi, 2 add network, 3 apps, 4 games
           void TestType(const char* ssid, const char* pass);   // previews: fill the text fields
 
           }  // namespace panel_ui
@@ -5763,15 +5768,25 @@ jobs:
           #include <cstdint>
           #include <cstdio>
           #include <cstdlib>
+          #include <cmath>
           #include <cstring>
           #include <string>
           #include <vector>
           #include "panel_ui.h"
+          #include <atomic>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <esp_timer.h>
+          #include "settings.h"
+          #include "chess.h"
+          #include "flappy.h"
 
           extern "C" {
           extern const lv_font_t music_font_loc;    // DejaVu Sans Bold 21 px, Vietnamese
           extern const lv_font_t music_font_cur;    // DejaVu Sans Bold 18 px, Vietnamese
           extern const lv_font_t music_font_time;   // DejaVu Sans 16 px, Vietnamese
+          extern const lv_font_t music_font_chess;  // DejaVu Sans 24 px, chess pieces U+2654..265F
+          extern const lv_font_t music_font_sec;    // digits
           extern const lv_font_t music_font_ico;    // DejaVu Sans 36 px, a few symbols for the app icons
           }
 
@@ -5789,14 +5804,15 @@ jobs:
           constexpr int kTrackX0 = 64;
           constexpr int kTrackX1 = 296;
 
-          enum Page { kMain = 0, kWifi = 1, kAdd = 2, kApps = 3 };
-          constexpr int kPages = 4;
+          enum Page { kMain = 0, kWifi = 1, kAdd = 2, kApps = 3, kGames = 4, kFlappy = 5, kChess = 6 };
+          constexpr int kPages = 7;
           enum BtnId {
               kBtnWifi = 1, kBtnClose,
               kBtnRow0, kBtnRow1, kBtnRow2, kBtnRow3,
               kBtnAdd, kBtnAp, kBtnWBack,
               kBtnABack, kBtnConnect, kBtnShow, kFieldSsid, kFieldPass,
-              kBtnAppsClose, kBtnApp0 = 40,   // app bubbles: kBtnApp0 + index
+              kBtnAppsClose, kBtnGames, kBtnGFlappy, kBtnGChess, kBtnGBack, kBtnFExit, kBtnCExit, kBtnCNew, kBtnCLevel,
+              kBtnApp0 = 40,   // app bubbles: kBtnApp0 + index
           };
 
           struct App {
@@ -5809,10 +5825,13 @@ jobs:
               {"Chat", "\xE2\x98\xBA", 0x1FAE4F},                 // smiley
               {"Dẫn đường", "\xE2\x9E\xA4", 0x2979FF},            // arrow
               {"Nhạc", "\xE2\x99\xAA", 0xE91E63},                 // note
+              {"Flappy Bird", "\xE2\x98\x85", 0xF9A825},          // star
+              {"Cờ vua", "\xE2\x99\x9E", 0x1F4E8C},               // knight
               {"Cài đặt", "\xE2\x9A\x99", 0x607D8B},              // gear
           };
           constexpr int kAppCount = sizeof(kAppList) / sizeof(kAppList[0]);
-          constexpr int kAppSettings = 3;   // index of the settings tile (opens the quick-settings page here)
+          constexpr int kAppFlappy = 3, kAppChess = 4;
+          constexpr int kAppSettings = 5;   // index of the settings tile (opens the quick-settings page here)
           enum KeyCode { kKeyShift = 1, kKeyDel = 2, kKeySym = 3, kKeyOk = 4 };
 
           struct Btn {
@@ -5842,6 +5861,7 @@ jobs:
               lv_obj_t* pg[kPages] = {};
               bool visible = false;
               int page = kMain;
+              int game_from = kGames;      // page a game returns to (apps or games list)
               Slider vol, br;
               int drag = 0;                // 0 none, 1 volume, 2 brightness
               int last_sent = -1;
@@ -5866,6 +5886,7 @@ jobs:
               lv_obj_t* f_pass_lbl = nullptr;
           };
           G g;
+          std::atomic<bool> g_game_on{false};
 
           lv_obj_t* Box(lv_obj_t* parent, int x, int y, int w, int h, int radius, uint32_t color) {
               lv_obj_t* o = lv_obj_create(parent);
@@ -6093,10 +6114,386 @@ jobs:
               g.drag = 0;
               g.pressed_btn = -1;
               g.pressed_key = -1;
+              g_game_on.store(p == kFlappy || p == kChess);
               if (p == kAdd) {
                   RefreshField();
                   RefreshKeys();
               }
+          }
+
+          // ======================================================================================= games
+          // Flappy Bird and chess against the machine, drawn on pages of this panel. Rules live in flappy.h / chess.h.
+          constexpr int kSq = 30;                  // chess square
+          constexpr int kBx = 60, kBy = 62;        // board origin: 240 x 240, inside the round display
+          constexpr uint32_t kLight = 0xD8C9A8, kDarkSq = 0x9A7A56;
+
+          struct GM {
+              // flappy
+              flappy::Game fl;
+              lv_obj_t* f_bird = nullptr;
+              lv_obj_t* f_pt[flappy::kPipes] = {};
+              lv_obj_t* f_pb[flappy::kPipes] = {};
+              lv_obj_t* f_score = nullptr;
+              lv_obj_t* f_msg = nullptr;
+              lv_obj_t* f_best = nullptr;
+              uint32_t f_tick = 0, f_dead_tick = 0;
+              int f_prev_state = 0;
+              int f_saved_best = 0;
+              // chess
+              chess::Position pos;
+              lv_obj_t* c_sq[64] = {};
+              lv_obj_t* c_fill[64] = {};
+              lv_obj_t* c_line[64] = {};
+              lv_obj_t* c_status = nullptr;
+              int sel = -1;
+              bool legal_to[64] = {};
+              int level = 2;                // 1 easy, 2 normal, 3 hard
+              int last_from = -1, last_to = -1;
+              bool over = false;
+              bool board_press = false;
+              bool chess_ready = false;
+              int game_id = 0;
+              std::atomic<int> ai{0};       // 0 idle, 1 thinking, 2 move ready, 3 failed
+              chess::Position ai_pos;
+              int ai_level = 2;
+              int ai_id = 0;
+              chess::Move ai_move;
+              char status[48] = {};
+          };
+          GM gm;
+
+          void PieceUtf8(int type, bool outline, char* out) {   // type 1..6 (pawn..king)
+              const uint32_t cp = static_cast<uint32_t>(0x2660 - type - (outline ? 6 : 0));
+              out[0] = static_cast<char>(0xE2);
+              out[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+              out[2] = static_cast<char>(0x80 | (cp & 0x3F));
+              out[3] = 0;
+          }
+
+          lv_obj_t* GLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
+              lv_obj_t* l = lv_label_create(parent);
+              lv_obj_set_style_text_font(l, font, 0);
+              lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+              lv_label_set_text(l, "");
+              lv_obj_align(l, LV_ALIGN_CENTER, 0, 0);
+              return l;
+          }
+
+          int LoadBest() {
+              Settings s("game", false);
+              return s.GetInt("flappy", 0);
+          }
+
+          void SaveBest(int v) {
+              Settings s("game", true);
+              s.SetInt("flappy", v);
+          }
+
+          // ---------------------------------------------------------------- Flappy Bird
+          void FlappyDraw() {
+              const auto& f = gm.fl;
+              lv_obj_set_pos(gm.f_bird, static_cast<int>(flappy::kBirdX - 13), static_cast<int>(f.y - 13));
+              for (int i = 0; i < flappy::kPipes; ++i) {
+                  const auto& pp = f.pipes[i];
+                  const int x = static_cast<int>(pp.x);
+                  if (x >= 360 || x + static_cast<int>(flappy::kPipeW) <= 0) {
+                      lv_obj_add_flag(gm.f_pt[i], LV_OBJ_FLAG_HIDDEN);
+                      lv_obj_add_flag(gm.f_pb[i], LV_OBJ_FLAG_HIDDEN);
+                      continue;
+                  }
+                  const int top_h = static_cast<int>(pp.gap_y - flappy::kGap / 2 - flappy::kTop);
+                  const int by = static_cast<int>(pp.gap_y + flappy::kGap / 2);
+                  const int bot_h = static_cast<int>(flappy::kBottom) - by;
+                  lv_obj_remove_flag(gm.f_pt[i], LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_remove_flag(gm.f_pb[i], LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_set_pos(gm.f_pt[i], x, static_cast<int>(flappy::kTop));
+                  lv_obj_set_size(gm.f_pt[i], static_cast<int>(flappy::kPipeW), top_h > 2 ? top_h : 2);
+                  lv_obj_set_pos(gm.f_pb[i], x, by);
+                  lv_obj_set_size(gm.f_pb[i], static_cast<int>(flappy::kPipeW), bot_h > 2 ? bot_h : 2);
+              }
+              char b[24];
+              snprintf(b, sizeof(b), "%d", f.score);
+              lv_label_set_text(gm.f_score, b);
+          }
+
+          void FlappyMessage() {
+              char b[48];
+              if (gm.fl.state == 0) {
+                  lv_label_set_text(gm.f_msg, "Chạm để bay");
+                  snprintf(b, sizeof(b), "Cao nhất: %d", gm.fl.best);
+                  lv_label_set_text(gm.f_best, b);
+                  lv_obj_remove_flag(gm.f_msg, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_remove_flag(gm.f_best, LV_OBJ_FLAG_HIDDEN);
+              } else if (gm.fl.state == 2) {
+                  lv_label_set_text(gm.f_msg, "Thua rồi! Chạm để chơi lại");
+                  snprintf(b, sizeof(b), "Điểm: %d   Cao nhất: %d", gm.fl.score, gm.fl.best);
+                  lv_label_set_text(gm.f_best, b);
+                  lv_obj_remove_flag(gm.f_msg, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_remove_flag(gm.f_best, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_obj_add_flag(gm.f_msg, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(gm.f_best, LV_OBJ_FLAG_HIDDEN);
+              }
+          }
+
+          void FlappyEnter() {
+              gm.f_saved_best = LoadBest();
+              gm.fl.best = gm.f_saved_best;
+              gm.fl.Reset(lv_tick_get());
+              gm.f_tick = lv_tick_get();
+              gm.f_prev_state = 0;
+              FlappyDraw();
+              FlappyMessage();
+          }
+
+          void FlappyTap() {
+              if (gm.fl.state == 2) {
+                  if (lv_tick_elaps(gm.f_dead_tick) < 600) {
+                      return;   // do not restart by accident
+                  }
+                  gm.fl.Reset(lv_tick_get());
+                  gm.f_tick = lv_tick_get();
+                  gm.f_prev_state = 0;
+              } else {
+                  gm.fl.Tap();
+              }
+              FlappyDraw();
+              FlappyMessage();
+          }
+
+          void FlappyFrame() {
+              const uint32_t now = lv_tick_get();
+              float dt = static_cast<float>(now - gm.f_tick) / 1000.0f;
+              gm.f_tick = now;
+              if (dt > 0.05f) {
+                  dt = 0.05f;
+              }
+              gm.fl.Step(dt);
+              if (gm.fl.state == 2 && gm.f_prev_state != 2) {
+                  gm.f_dead_tick = now;
+                  if (gm.fl.best > gm.f_saved_best) {
+                      gm.f_saved_best = gm.fl.best;
+                      SaveBest(gm.f_saved_best);
+                  }
+                  FlappyMessage();
+              } else if (gm.fl.state == 1 && gm.f_prev_state == 0) {
+                  FlappyMessage();
+              }
+              gm.f_prev_state = gm.fl.state;
+              FlappyDraw();
+          }
+
+          void BuildFlappy(lv_obj_t* p) {
+              Box(p, 0, 0, 360, 360, 0, 0x4EC0CA);
+              for (int i = 0; i < flappy::kPipes; ++i) {
+                  gm.f_pt[i] = Box(p, 400, 40, static_cast<int>(flappy::kPipeW), 40, 4, 0x5DB23A);
+                  gm.f_pb[i] = Box(p, 400, 200, static_cast<int>(flappy::kPipeW), 40, 4, 0x5DB23A);
+                  lv_obj_set_style_border_width(gm.f_pt[i], 2, 0);
+                  lv_obj_set_style_border_color(gm.f_pt[i], lv_color_hex(0x2F6B1A), 0);
+                  lv_obj_set_style_border_width(gm.f_pb[i], 2, 0);
+                  lv_obj_set_style_border_color(gm.f_pb[i], lv_color_hex(0x2F6B1A), 0);
+              }
+              Box(p, 0, static_cast<int>(flappy::kBottom), 360, 40, 0, 0xDED895);
+              gm.f_bird = Box(p, 87, 167, 26, 26, 13, 0xFFD54F);
+              Box(gm.f_bird, 15, 5, 6, 6, 3, 0x000000);       // eye
+              Box(gm.f_bird, 18, 14, 8, 6, 2, 0xFF7043);      // beak
+              gm.f_score = Text(p, &music_font_sec, 0xFFFFFF, 130, 42, 100, LV_TEXT_ALIGN_CENTER, "0");
+              gm.f_msg = Text(p, &music_font_cur, 0xFFFFFF, 50, 118, 260, LV_TEXT_ALIGN_CENTER, "");
+              gm.f_best = Text(p, &music_font_cur, 0xFFF59D, 50, 214, 260, LV_TEXT_ALIGN_CENTER, "");
+              AddBtn(kFlappy, kBtnFExit, 135, 326, 90, 26, "Thoát", 0x16365F, &music_font_cur);
+          }
+
+          // ---------------------------------------------------------------- chess
+          void ChessStatus(const char* s) {
+              snprintf(gm.status, sizeof(gm.status), "%s", s);
+              if (gm.c_status != nullptr) {
+                  lv_label_set_text(gm.c_status, gm.status);
+              }
+          }
+
+          void ChessRefresh() {
+              for (int sq = 0; sq < 64; ++sq) {
+                  const int r = sq / 8, c = sq % 8;
+                  uint32_t col = ((r + c) & 1) ? kDarkSq : kLight;
+                  const int8_t v = gm.pos.b[sq];
+                  if (sq == gm.last_from || sq == gm.last_to) {
+                      col = ((r + c) & 1) ? 0xB5A24A : 0xDCD27E;
+                  }
+                  if (gm.sel >= 0 && gm.legal_to[sq]) {
+                      col = v != 0 ? 0xE57373 : 0x7FD18B;
+                  }
+                  if (sq == gm.sel) {
+                      col = 0xF2C230;
+                  }
+                  lv_obj_set_style_bg_color(gm.c_sq[sq], lv_color_hex(col), 0);
+                  if (v == 0) {
+                      lv_label_set_text(gm.c_fill[sq], "");
+                      lv_label_set_text(gm.c_line[sq], "");
+                  } else {
+                      char u[4];
+                      const int t = v > 0 ? v : -v;
+                      PieceUtf8(t, false, u);
+                      lv_label_set_text(gm.c_fill[sq], u);
+                      lv_obj_set_style_text_color(gm.c_fill[sq], lv_color_hex(v > 0 ? 0xFFFFFF : 0x151515), 0);
+                      if (v > 0) {
+                          PieceUtf8(t, true, u);
+                          lv_label_set_text(gm.c_line[sq], u);
+                      } else {
+                          lv_label_set_text(gm.c_line[sq], "");
+                      }
+                  }
+              }
+          }
+
+          void ChessNew() {
+              gm.game_id++;
+              gm.pos.Reset();
+              gm.sel = -1;
+              memset(gm.legal_to, 0, sizeof(gm.legal_to));
+              gm.last_from = gm.last_to = -1;
+              gm.over = false;
+              ChessStatus("Lượt bạn (quân trắng)");
+              ChessRefresh();
+          }
+
+          void AiYield() { vTaskDelay(1); }
+
+          void AiTask(void*) {
+              chess::Move m;
+              const bool ok = chess::BestMove(gm.ai_pos, gm.ai_level, m, static_cast<uint32_t>(esp_timer_get_time()), AiYield);
+              gm.ai_move = m;
+              gm.ai.store(ok ? 2 : 3);
+              vTaskDelete(nullptr);
+          }
+
+          // after any move: decide what comes next
+          void ChessAfterMove() {
+              const int st = chess::Status(gm.pos);
+              if (st == 1) {
+                  gm.over = true;
+                  ChessStatus(gm.pos.white_to_move ? "Máy thắng! Chiếu hết" : "Bạn thắng! Chiếu hết");
+              } else if (st >= 2) {
+                  gm.over = true;
+                  ChessStatus("Hòa cờ");
+              } else if (gm.pos.white_to_move) {
+                  ChessStatus(chess::InCheck(gm.pos, true) ? "Bạn đang bị chiếu!" : "Lượt bạn");
+              } else {
+                  ChessStatus("Máy đang nghĩ...");
+                  gm.ai_pos = gm.pos;
+                  gm.ai_level = gm.level;
+                  gm.ai_id = gm.game_id;
+                  gm.ai.store(1);
+                  if (xTaskCreate(AiTask, "chess_ai", 20480, nullptr, 3, nullptr) != pdPASS) {
+                      gm.ai.store(0);
+                      ChessStatus("Máy không chạy được");
+                  }
+              }
+              ChessRefresh();
+          }
+
+          void ChessPlay(const chess::Move& m) {
+              chess::Apply(gm.pos, m);
+              gm.last_from = m.from;
+              gm.last_to = m.to;
+              gm.sel = -1;
+              memset(gm.legal_to, 0, sizeof(gm.legal_to));
+              ChessAfterMove();
+          }
+
+          void ChessTap(int x, int y) {
+              if (gm.ai.load() != 0 || gm.over || !gm.pos.white_to_move) {
+                  return;
+              }
+              if (x < kBx || y < kBy || x >= kBx + 8 * kSq || y >= kBy + 8 * kSq) {
+                  return;
+              }
+              const int sq = ((y - kBy) / kSq) * 8 + (x - kBx) / kSq;
+              if (gm.sel >= 0 && gm.legal_to[sq]) {
+                  chess::Move mv[chess::kMaxMoves];
+                  const int n = chess::GenLegal(gm.pos, mv);
+                  for (int i = 0; i < n; ++i) {
+                      if (mv[i].from == gm.sel && mv[i].to == sq && (mv[i].promo == 0 || mv[i].promo == chess::kQueen)) {
+                          ChessPlay(mv[i]);
+                          return;
+                      }
+                  }
+              }
+              gm.sel = -1;
+              memset(gm.legal_to, 0, sizeof(gm.legal_to));
+              if (gm.pos.b[sq] > 0) {
+                  gm.sel = sq;
+                  chess::Move mv[chess::kMaxMoves];
+                  const int n = chess::GenLegal(gm.pos, mv);
+                  for (int i = 0; i < n; ++i) {
+                      if (mv[i].from == sq) {
+                          gm.legal_to[mv[i].to] = true;
+                      }
+                  }
+              }
+              ChessRefresh();
+          }
+
+          void ChessFrame() {
+              const int a = gm.ai.load();
+              if (a == 0 || a == 1) {
+                  return;
+              }
+              gm.ai.store(0);
+              if (gm.ai_id != gm.game_id) {
+                  return;   // a new game was started while the machine was thinking
+              }
+              if (a == 3) {
+                  ChessStatus("Máy không đi được");
+                  return;
+              }
+              chess::Move mv[chess::kMaxMoves];
+              const int n = chess::GenLegal(gm.pos, mv);
+              for (int i = 0; i < n; ++i) {
+                  if (mv[i] == gm.ai_move) {
+                      ChessPlay(gm.ai_move);
+                      return;
+                  }
+              }
+              ChessStatus("Máy đi sai, bắt đầu lại");
+          }
+
+          void ChessLevelLabel() {
+              Btn* b = FindBtn(kBtnCLevel);
+              if (b != nullptr) {
+                  lv_label_set_text(b->lbl, gm.level == 1 ? "Dễ" : (gm.level == 2 ? "Vừa" : "Khó"));
+              }
+          }
+
+          void ChessEnter() {
+              if (!gm.chess_ready) {
+                  gm.chess_ready = true;
+                  ChessNew();
+              } else {
+                  ChessRefresh();
+                  lv_label_set_text(gm.c_status, gm.status);
+              }
+              ChessLevelLabel();
+          }
+
+          void BuildChess(lv_obj_t* p) {
+              gm.c_status = Text(p, &music_font_cur, 0xFFEB3B, 70, 24, 220, LV_TEXT_ALIGN_CENTER, "");
+              for (int sq = 0; sq < 64; ++sq) {
+                  const int r = sq / 8, c = sq % 8;
+                  gm.c_sq[sq] = Box(p, kBx + c * kSq, kBy + r * kSq, kSq, kSq, 0, ((r + c) & 1) ? kDarkSq : kLight);
+                  gm.c_fill[sq] = GLabel(gm.c_sq[sq], &music_font_chess, 0xFFFFFF);
+                  gm.c_line[sq] = GLabel(gm.c_sq[sq], &music_font_chess, 0x000000);
+              }
+              AddBtn(kChess, kBtnCExit, 102, 310, 54, 26, "Thoát", 0x16365F, &music_font_cur);
+              AddBtn(kChess, kBtnCNew, 160, 310, 54, 26, "Mới", 0x1B7A3E, &music_font_cur);
+              AddBtn(kChess, kBtnCLevel, 218, 310, 54, 26, "Vừa", 0x7A4B1B, &music_font_cur);
+          }
+
+          void BuildGames(lv_obj_t* p) {
+              Text(p, &music_font_cur, kCyan, 80, 26, 200, LV_TEXT_ALIGN_CENTER, "Trò chơi");
+              AddBtn(kGames, kBtnGFlappy, 62, 76, 236, 50, "Flappy Bird", 0x1B7A3E, &music_font_cur);
+              AddBtn(kGames, kBtnGChess, 62, 140, 236, 50, "Cờ vua (đấu với máy)", 0x1F4E8C, &music_font_cur);
+              Text(p, &music_font_cur, kGrey, 60, 206, 240, LV_TEXT_ALIGN_CENTER, "Cờ đam, cờ gánh, cờ tướng: sắp có");
+              AddBtn(kGames, kBtnGBack, 130, 296, 100, 32, "Quay lại", 0x16365F, &music_font_cur);
           }
 
           void Build(int w, int h) {
@@ -6125,7 +6522,8 @@ jobs:
                   g.wifi_btn_lbl = g.btns[b].lbl;
                   lv_obj_set_style_text_align(g.wifi_btn_lbl, LV_TEXT_ALIGN_LEFT, 0);
                   lv_obj_align(g.wifi_btn_lbl, LV_ALIGN_LEFT_MID, 8, 0);
-                  AddBtn(kMain, kBtnClose, 120, 262, 120, 38, "Đóng", 0x16365F, &music_font_cur);
+                  AddBtn(kMain, kBtnGames, 62, 258, 112, 38, "Trò chơi", 0x7A4B1B, &music_font_cur);
+                  AddBtn(kMain, kBtnClose, 186, 258, 112, 38, "Đóng", 0x16365F, &music_font_cur);
               }
               // ---- Wi-Fi page
               {
@@ -6153,24 +6551,32 @@ jobs:
                   AddBtn(kAdd, kBtnShow, 256, 92, 52, 30, "Hiện", 0x16365F, &music_font_cur);
                   BuildKeyboard();
               }
-              // ---- apps page: round bubbles with a symbol and the name below
+              // ---- apps page: icons in a column that follows the curved left edge of the round display
               {
-                  lv_obj_t* p = g.pg[kApps];
-                  Text(p, &music_font_cur, kCyan, 80, 22, 200, LV_TEXT_ALIGN_CENTER, "Ứng dụng");
-                  static const int kPos2[4][2] = {{128, 110}, {232, 110}, {128, 208}, {232, 208}};      // up to 4 apps: 2 x 2
-                  static const int kPos7[7][2] = {{140, 86}, {220, 86}, {100, 174}, {180, 174}, {260, 174}, {140, 262}, {220, 262}};
-                  const bool small = kAppCount <= 4;
-                  const int d = small ? 72 : 64;
-                  for (int i = 0; i < kAppCount && i < 7; ++i) {
-                      const int cx = small ? kPos2[i][0] : kPos7[i][0];
-                      const int cy = small ? kPos2[i][1] : kPos7[i][1];
-                      const int b = AddBtn(kApps, kBtnApp0 + i, cx - d / 2, cy - d / 2, d, d, kAppList[i].glyph, kAppList[i].color,
-                                           &music_font_ico);
-                      lv_obj_set_style_radius(g.btns[b].box, d / 2, 0);
-                      Text(p, &music_font_cur, 0xFFFFFF, cx - 60, cy + d / 2 + 4, 120, LV_TEXT_ALIGN_CENTER, kAppList[i].name);
+                  const double kR = 135.0;
+                  const int n = kAppCount;
+                  for (int i = 0; i < n; ++i) {
+                      const double dy = (i - (n - 1) / 2.0) * 50.0;
+                      const int cy = 180 + static_cast<int>(dy);
+                      const int cx = 180 - static_cast<int>(std::sqrt(kR * kR - dy * dy));
+                      const int b = AddBtn(kApps, kBtnApp0 + i, cx - 22, cy - 22, 160, 44, kAppList[i].name, 0x14284A,
+                                           &music_font_cur);
+                      lv_obj_set_style_radius(g.btns[b].box, 22, 0);
+                      lv_obj_set_width(g.btns[b].lbl, 96);
+                      lv_obj_set_style_text_align(g.btns[b].lbl, LV_TEXT_ALIGN_LEFT, 0);
+                      lv_obj_align(g.btns[b].lbl, LV_ALIGN_LEFT_MID, 54, 0);
+                      lv_obj_t* ic = Box(g.btns[b].box, 0, 0, 44, 44, 22, kAppList[i].color);
+                      lv_obj_t* gl = lv_label_create(ic);
+                      lv_obj_set_style_text_font(gl, &music_font_ico, 0);
+                      lv_obj_set_style_text_color(gl, lv_color_hex(0xFFFFFF), 0);
+                      lv_label_set_text(gl, kAppList[i].glyph);
+                      lv_obj_align(gl, LV_ALIGN_CENTER, 0, 0);
                   }
-                  AddBtn(kApps, kBtnAppsClose, 130, 296, 100, 32, "Đóng", 0x16365F, &music_font_cur);
+                  AddBtn(kApps, kBtnAppsClose, 262, 164, 64, 32, "Đóng", 0x16365F, &music_font_cur);
               }
+              BuildGames(g.pg[kGames]);
+              BuildFlappy(g.pg[kFlappy]);
+              BuildChess(g.pg[kChess]);
               SetPageInternal(kMain);
               lv_obj_add_flag(g.root, LV_OBJ_FLAG_HIDDEN);
           }
@@ -6180,10 +6586,6 @@ jobs:
                   return;
               }
               Btn& b = g.btns[idx];
-              if (b.id >= kBtnApp0) {
-                  lv_obj_set_style_bg_opa(b.box, on ? LV_OPA_60 : LV_OPA_COVER, 0);   // app bubbles keep their colour
-                  return;
-              }
               lv_obj_set_style_bg_color(b.box, lv_color_hex(on ? kCardHi : b.color), 0);
           }
 
@@ -6264,6 +6666,33 @@ jobs:
                           SetPageInternal(kWifi);
                       }
                       break;
+                  case kBtnGames:
+                      SetPageInternal(kGames);
+                      break;
+                  case kBtnGBack:
+                      SetPageInternal(kMain);
+                      break;
+                  case kBtnGFlappy:
+                      g.game_from = kGames;
+                      SetPageInternal(kFlappy);
+                      FlappyEnter();
+                      break;
+                  case kBtnGChess:
+                      g.game_from = kGames;
+                      SetPageInternal(kChess);
+                      ChessEnter();
+                      break;
+                  case kBtnFExit:
+                  case kBtnCExit:
+                      SetPageInternal(g.game_from);
+                      break;
+                  case kBtnCNew:
+                      ChessNew();
+                      break;
+                  case kBtnCLevel:
+                      gm.level = gm.level % 3 + 1;
+                      ChessLevelLabel();
+                      break;
                   case kBtnShow:
                       g.show_pass = !g.show_pass;
                       RefreshField();
@@ -6272,6 +6701,14 @@ jobs:
                       if (id >= kBtnApp0 && id < kBtnApp0 + kAppCount) {
                           if (id - kBtnApp0 == kAppSettings) {
                               SetPageInternal(kMain);
+                          } else if (id - kBtnApp0 == kAppFlappy) {
+                              g.game_from = kApps;
+                              SetPageInternal(kFlappy);
+                              FlappyEnter();
+                          } else if (id - kBtnApp0 == kAppChess) {
+                              g.game_from = kApps;
+                              SetPageInternal(kChess);
+                              ChessEnter();
                           } else {
                               ev.type = panel_ui::kLaunch;
                               ev.value = id - kBtnApp0;
@@ -6331,12 +6768,15 @@ jobs:
 
           void Hide() {
               g.visible = false;
+              g_game_on.store(false);
               if (g.root != nullptr) {
                   lv_obj_add_flag(g.root, LV_OBJ_FLAG_HIDDEN);
               }
           }
 
           bool Visible() { return g.visible; }
+
+          bool GameActive() { return g.visible && g_game_on.load(); }
 
           void SetPage(int page) {
               if (g.root != nullptr) {
@@ -6355,6 +6795,14 @@ jobs:
 
           void Update(const Info& info) {
               if (g.root == nullptr || !g.visible) {
+                  return;
+              }
+              if (g.page == kFlappy) {
+                  FlappyFrame();
+                  return;
+              }
+              if (g.page == kChess) {
+                  ChessFrame();
                   return;
               }
               g.info = info;
@@ -6399,6 +6847,15 @@ jobs:
                   g.drag = 0;
                   g.pressed_btn = -1;
                   g.pressed_key = -1;
+                  gm.board_press = false;
+                  if (g.page == kFlappy && HitBtn(x, y) < 0) {
+                      FlappyTap();
+                      return true;
+                  }
+                  if (g.page == kChess && HitBtn(x, y) < 0) {
+                      gm.board_press = true;
+                      return true;
+                  }
                   if (g.page == kMain) {
                       if (y >= g.vol.yc - 24 && y <= g.vol.yc + 24 && x >= kTrackX0 - 20 && x <= kTrackX1 + 20) {
                           g.drag = 1;
@@ -6468,6 +6925,11 @@ jobs:
               }
               g.drag = 0;
               g.last_sent = -1;
+              if (gm.board_press) {
+                  gm.board_press = false;
+                  ChessTap(x, y);
+                  return true;
+              }
               if (g.pressed_btn >= 0) {
                   Highlight(g.pressed_btn, false);
                   const int now = HitBtn(x, y);
@@ -6532,9 +6994,11 @@ jobs:
           namespace idle_hub {
           namespace {
 
+          constexpr bool kCloseQuietChat = false;   // paused: the chat screen stays as it was before (the 7 s rule below is off)
           constexpr int kChatIdleMs = 7000;        // a chat without any conversation for this long is closed, noise or not
           constexpr int kShowAfterIdleMs = 800;    // quiet time before the idle screen comes up
           constexpr int kIdleBrightDefault = 40;   // backlight percent while the idle screen is up
+          constexpr int kGameTimeoutMs = 300000;    // a game page stays up this long without a touch
           constexpr int kPanelTimeoutMs = 30000;   // the quick-settings panel closes after this long without a touch
           constexpr int kConnectWaitMs = 25000;    // how long a Wi-Fi switch may take before it is reported as failed
 
@@ -6969,6 +7433,9 @@ jobs:
               auto* display = Board::GetInstance().GetDisplay();
               g_panel_touch_ms.store(esp_timer_get_time() / 1000);
               music_media::ScreenIdleTicks().store(0);
+              if ((m.kind == 3 || m.kind == 4) && g_panel.load() && panel_ui::GameActive()) {
+                  return;   // a swipe inside a game must not reset the panel
+              }
               if (m.kind == 3 || m.kind == 4) {   // 3 = settings (swipe down), 4 = applications (swipe in from a side edge)
                   {
                       std::lock_guard<std::mutex> g(g_mu);
@@ -6991,7 +7458,7 @@ jobs:
               if (!g_panel.load()) {
                   return;
               }
-              if (now_ms - g_panel_touch_ms.load() > kPanelTimeoutMs) {
+              if (now_ms - g_panel_touch_ms.load() > (panel_ui::GameActive() ? kGameTimeoutMs : kPanelTimeoutMs)) {
                   ClosePanel();
                   return;
               }
@@ -7062,6 +7529,10 @@ jobs:
                       last_panel_ms = now_ms;
                       PanelTick(now_ms);
                   }
+                  if (g_panel.load() && panel_ui::GameActive()) {
+                      panel_ui::Info gi;   // animation frame of the game page (about every 30 ms)
+                      Board::GetInstance().GetDisplay()->UpdatePanel(gi);
+                  }
                   auto& sess = music_media::Sess();
                   const bool music = sess.active || sess.resume_pending;
 
@@ -7075,7 +7546,7 @@ jobs:
                           listen_start = now_ms;   // the user is busy with the settings panel: do not close the chat
                       }
                       const int64_t act = std::max<int64_t>(listen_start, music_media::ChatActivityMs().load());
-                      if (!music && now_ms - act >= kChatIdleMs) {
+                      if (kCloseQuietChat && !music && now_ms - act >= kChatIdleMs) {
                           listen_start = now_ms;
                           ESP_LOGI(TAG, "no conversation for %d s, leaving the chat", kChatIdleMs / 1000);
                           app.CloseAudioChannelForMusic();
@@ -7177,8 +7648,8 @@ jobs:
               }
               if (phase == 0) {
                   // the side-edge launcher is paused for now: only the top edge starts a gesture
-                  constexpr bool kLauncherSwipe = false;
-                  zone = y <= 90 ? 1 : (kLauncherSwipe ? (x <= 30 ? 2 : (x >= 330 ? 3 : 0)) : 0);
+                  constexpr bool kLauncherSwipe = true;
+                  zone = y <= 90 ? 1 : (kLauncherSwipe ? (x <= 30 ? 2 : 0) : 0);
                   track = zone != 0;
                   sx = x;
                   sy = y;
@@ -7232,6 +7703,576 @@ jobs:
           }  // namespace idle_hub
           """, encoding="utf-8")
 
+          (main / "display" / "chess.h").write_text(r"""#pragma once
+          // Small chess engine: full rules (castling, en passant, promotion), alpha-beta search with a node budget.
+          // No dependencies, so it is tested on a PC with g++ and used unchanged on the ESP32-S3.
+          #include <cstdint>
+          #include <cstring>
+
+          namespace chess {
+
+          enum Piece : int8_t { kEmpty = 0, kPawn = 1, kKnight = 2, kBishop = 3, kRook = 4, kQueen = 5, kKing = 6 };
+          // board[sq]: > 0 white, < 0 black, sq = row * 8 + col, row 0 = rank 8 (black side, top), row 7 = rank 1 (white side)
+
+          struct Move {
+              uint8_t from = 0, to = 0;
+              int8_t promo = 0;    // piece type when a pawn promotes (0 = none)
+              bool operator==(const Move& o) const { return from == o.from && to == o.to && promo == o.promo; }
+          };
+
+          struct Position {
+              int8_t b[64];
+              bool white_to_move;
+              uint8_t castle;      // bit 0 white king side, 1 white queen side, 2 black king side, 3 black queen side
+              int8_t ep;           // square a pawn can capture en passant on, -1 = none
+              int halfmove;        // plies since a pawn move or a capture (fifty-move rule)
+
+              void Reset() {
+                  static const int8_t back[8] = {kRook, kKnight, kBishop, kQueen, kKing, kBishop, kKnight, kRook};
+                  for (int i = 0; i < 64; ++i) {
+                      b[i] = 0;
+                  }
+                  for (int c = 0; c < 8; ++c) {
+                      b[c] = static_cast<int8_t>(-back[c]);
+                      b[8 + c] = -kPawn;
+                      b[48 + c] = kPawn;
+                      b[56 + c] = back[c];
+                  }
+                  white_to_move = true;
+                  castle = 15;
+                  ep = -1;
+                  halfmove = 0;
+              }
+          };
+
+          inline int Sign(const Position& p) { return p.white_to_move ? 1 : -1; }
+
+          // is square sq attacked by the side "by_white"?
+          inline bool Attacked(const Position& p, int sq, bool by_white) {
+              const int s = by_white ? 1 : -1;
+              const int r = sq / 8, c = sq % 8;
+              // pawns: a white pawn attacks up the board (towards row 0)
+              const int pr = by_white ? r + 1 : r - 1;
+              if (pr >= 0 && pr < 8) {
+                  if (c > 0 && p.b[pr * 8 + c - 1] == s * kPawn) return true;
+                  if (c < 7 && p.b[pr * 8 + c + 1] == s * kPawn) return true;
+              }
+              static const int kn[8][2] = {{-2, -1}, {-2, 1}, {-1, -2}, {-1, 2}, {1, -2}, {1, 2}, {2, -1}, {2, 1}};
+              for (auto& d : kn) {
+                  const int rr = r + d[0], cc = c + d[1];
+                  if (rr >= 0 && rr < 8 && cc >= 0 && cc < 8 && p.b[rr * 8 + cc] == s * kKnight) return true;
+              }
+              for (int dr = -1; dr <= 1; ++dr) {
+                  for (int dc = -1; dc <= 1; ++dc) {
+                      if (dr == 0 && dc == 0) continue;
+                      const int rr = r + dr, cc = c + dc;
+                      if (rr >= 0 && rr < 8 && cc >= 0 && cc < 8 && p.b[rr * 8 + cc] == s * kKing) return true;
+                      // sliding pieces along this direction
+                      int x = rr, y = cc;
+                      while (x >= 0 && x < 8 && y >= 0 && y < 8) {
+                          const int8_t v = p.b[x * 8 + y];
+                          if (v != 0) {
+                              const bool diag = dr != 0 && dc != 0;
+                              if (v == s * kQueen || (diag && v == s * kBishop) || (!diag && v == s * kRook)) return true;
+                              break;
+                          }
+                          x += dr;
+                          y += dc;
+                      }
+                  }
+              }
+              return false;
+          }
+
+          inline int KingSquare(const Position& p, bool white) {
+              const int8_t k = white ? kKing : -kKing;
+              for (int i = 0; i < 64; ++i) {
+                  if (p.b[i] == k) return i;
+              }
+              return -1;
+          }
+
+          inline bool InCheck(const Position& p, bool white) {
+              const int k = KingSquare(p, white);
+              return k >= 0 && Attacked(p, k, !white);
+          }
+
+          // plays the move on p (no legality check)
+          inline void Apply(Position& p, const Move& m) {
+              const int8_t pc = p.b[m.from];
+              const int8_t cap = p.b[m.to];
+              const int s = pc > 0 ? 1 : -1;
+              const int type = pc > 0 ? pc : -pc;
+              const int fr = m.from / 8, fc = m.from % 8, tr = m.to / 8, tc = m.to % 8;
+              p.halfmove = (type == kPawn || cap != 0) ? 0 : p.halfmove + 1;
+              p.b[m.to] = pc;
+              p.b[m.from] = 0;
+              if (type == kPawn && m.to == p.ep && fc != tc && cap == 0) {
+                  p.b[fr * 8 + tc] = 0;                 // en passant: the captured pawn sits beside the start square
+              }
+              if (m.promo != 0) {
+                  p.b[m.to] = static_cast<int8_t>(s * m.promo);
+              }
+              if (type == kKing && (tc - fc == 2 || tc - fc == -2)) {   // castling: move the rook too
+                  if (tc > fc) {
+                      p.b[fr * 8 + 5] = p.b[fr * 8 + 7];
+                      p.b[fr * 8 + 7] = 0;
+                  } else {
+                      p.b[fr * 8 + 3] = p.b[fr * 8 + 0];
+                      p.b[fr * 8 + 0] = 0;
+                  }
+              }
+              // castling rights
+              if (type == kKing) {
+                  p.castle &= s > 0 ? ~3 : ~12;
+              }
+              auto rook_sq = [&](int sq) {
+                  if (sq == 63) p.castle &= ~1;
+                  if (sq == 56) p.castle &= ~2;
+                  if (sq == 7) p.castle &= ~4;
+                  if (sq == 0) p.castle &= ~8;
+              };
+              rook_sq(m.from);
+              rook_sq(m.to);
+              // en passant target
+              p.ep = -1;
+              if (type == kPawn && (tr - fr == 2 || tr - fr == -2)) {
+                  p.ep = static_cast<int8_t>(((fr + tr) / 2) * 8 + fc);
+              }
+              p.white_to_move = !p.white_to_move;
+          }
+
+          // pseudo-legal moves of the side to move (the king may be left in check); returns the count
+          inline int GenPseudo(const Position& p, Move* out) {
+              int n = 0;
+              const int s = Sign(p);
+              auto add = [&](int from, int to, int promo = 0) {
+                  out[n].from = static_cast<uint8_t>(from);
+                  out[n].to = static_cast<uint8_t>(to);
+                  out[n].promo = static_cast<int8_t>(promo);
+                  ++n;
+              };
+              for (int sq = 0; sq < 64; ++sq) {
+                  const int8_t v = p.b[sq];
+                  if (v == 0 || (v > 0) != (s > 0)) continue;
+                  const int type = v > 0 ? v : -v;
+                  const int r = sq / 8, c = sq % 8;
+                  if (type == kPawn) {
+                      const int dir = s > 0 ? -1 : 1;
+                      const int start = s > 0 ? 6 : 1;
+                      const int last = s > 0 ? 0 : 7;
+                      const int r1 = r + dir;
+                      if (r1 < 0 || r1 > 7) continue;
+                      if (p.b[r1 * 8 + c] == 0) {
+                          if (r1 == last) {
+                              add(sq, r1 * 8 + c, kQueen);
+                              add(sq, r1 * 8 + c, kKnight);
+                              add(sq, r1 * 8 + c, kRook);
+                              add(sq, r1 * 8 + c, kBishop);
+                          } else {
+                              add(sq, r1 * 8 + c);
+                              if (r == start && p.b[(r + 2 * dir) * 8 + c] == 0) add(sq, (r + 2 * dir) * 8 + c);
+                          }
+                      }
+                      for (int dc = -1; dc <= 1; dc += 2) {
+                          const int cc = c + dc;
+                          if (cc < 0 || cc > 7) continue;
+                          const int to = r1 * 8 + cc;
+                          const int8_t t = p.b[to];
+                          if ((t != 0 && (t > 0) != (s > 0)) || (t == 0 && to == p.ep)) {
+                              if (r1 == last) {
+                                  add(sq, to, kQueen);
+                                  add(sq, to, kKnight);
+                                  add(sq, to, kRook);
+                                  add(sq, to, kBishop);
+                              } else {
+                                  add(sq, to);
+                              }
+                          }
+                      }
+                  } else if (type == kKnight || type == kKing) {
+                      static const int kn[8][2] = {{-2, -1}, {-2, 1}, {-1, -2}, {-1, 2}, {1, -2}, {1, 2}, {2, -1}, {2, 1}};
+                      static const int kg[8][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, -1}, {1, 0}, {1, 1}};
+                      const int(*d)[2] = type == kKnight ? kn : kg;
+                      for (int i = 0; i < 8; ++i) {
+                          const int rr = r + d[i][0], cc = c + d[i][1];
+                          if (rr < 0 || rr > 7 || cc < 0 || cc > 7) continue;
+                          const int8_t t = p.b[rr * 8 + cc];
+                          if (t == 0 || (t > 0) != (s > 0)) add(sq, rr * 8 + cc);
+                      }
+                      if (type == kKing) {
+                          const int row = s > 0 ? 7 : 0;
+                          if (r == row && c == 4 && !Attacked(p, sq, s < 0)) {
+                              const int ks = s > 0 ? 1 : 4, qs = s > 0 ? 2 : 8;
+                              if ((p.castle & ks) && p.b[row * 8 + 5] == 0 && p.b[row * 8 + 6] == 0 &&
+                                  p.b[row * 8 + 7] == s * kRook && !Attacked(p, row * 8 + 5, s < 0) && !Attacked(p, row * 8 + 6, s < 0)) {
+                                  add(sq, row * 8 + 6);
+                              }
+                              if ((p.castle & qs) && p.b[row * 8 + 3] == 0 && p.b[row * 8 + 2] == 0 && p.b[row * 8 + 1] == 0 &&
+                                  p.b[row * 8 + 0] == s * kRook && !Attacked(p, row * 8 + 3, s < 0) && !Attacked(p, row * 8 + 2, s < 0)) {
+                                  add(sq, row * 8 + 2);
+                              }
+                          }
+                      }
+                  } else {
+                      static const int dd[8][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+                      const int from = type == kRook ? 4 : 0;
+                      const int to = type == kBishop ? 4 : 8;
+                      for (int i = from; i < to; ++i) {
+                          int rr = r + dd[i][0], cc = c + dd[i][1];
+                          while (rr >= 0 && rr < 8 && cc >= 0 && cc < 8) {
+                              const int8_t t = p.b[rr * 8 + cc];
+                              if (t == 0) {
+                                  add(sq, rr * 8 + cc);
+                              } else {
+                                  if ((t > 0) != (s > 0)) add(sq, rr * 8 + cc);
+                                  break;
+                              }
+                              rr += dd[i][0];
+                              cc += dd[i][1];
+                          }
+                      }
+                  }
+              }
+              return n;
+          }
+
+          constexpr int kMaxMoves = 256;
+
+          // legal moves of the side to move; returns the count
+          inline int GenLegal(const Position& p, Move* out) {
+              Move tmp[kMaxMoves];
+              const int n = GenPseudo(p, tmp);
+              int k = 0;
+              const bool white = p.white_to_move;
+              for (int i = 0; i < n; ++i) {
+                  Position q = p;
+                  Apply(q, tmp[i]);
+                  if (!InCheck(q, white)) out[k++] = tmp[i];
+              }
+              return k;
+          }
+
+          // 0 playing, 1 the side to move is checkmated, 2 stalemate, 3 draw (fifty moves / not enough material)
+          inline int Status(const Position& p) {
+              Move mv[kMaxMoves];
+              if (GenLegal(p, mv) == 0) return InCheck(p, p.white_to_move) ? 1 : 2;
+              if (p.halfmove >= 100) return 3;
+              int minor = 0, others = 0;
+              for (int i = 0; i < 64; ++i) {
+                  const int t = p.b[i] > 0 ? p.b[i] : -p.b[i];
+                  if (t == kKnight || t == kBishop) ++minor;
+                  else if (t != 0 && t != kKing) ++others;
+              }
+              if (others == 0 && minor <= 1) return 3;
+              return 0;
+          }
+
+          // ---------------------------------------------------------------- search
+          namespace detail {
+
+          constexpr int kVal[7] = {0, 100, 320, 330, 500, 900, 0};
+
+          // piece-square tables from white's point of view (row 0 = rank 8)
+          constexpr int8_t kPawnT[64] = {0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10,
+                                         5, 5, 10, 25, 25, 10, 5, 5, 0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5,
+                                         5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0};
+          constexpr int8_t kKnightT[64] = {-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0, 0, 0, 0, -20, -40,
+                                           -30, 0, 10, 15, 15, 10, 0, -30, -30, 5, 15, 20, 20, 15, 5, -30,
+                                           -30, 0, 15, 20, 20, 15, 0, -30, -30, 5, 10, 15, 15, 10, 5, -30,
+                                           -40, -20, 0, 5, 5, 0, -20, -40, -50, -40, -30, -30, -30, -30, -40, -50};
+          constexpr int8_t kBishopT[64] = {-20, -10, -10, -10, -10, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10,
+                                           -10, 0, 5, 10, 10, 5, 0, -10, -10, 5, 5, 10, 10, 5, 5, -10,
+                                           -10, 0, 10, 10, 10, 10, 0, -10, -10, 10, 10, 10, 10, 10, 10, -10,
+                                           -10, 5, 0, 0, 0, 0, 5, -10, -20, -10, -10, -10, -10, -10, -10, -20};
+          constexpr int8_t kRookT[64] = {0, 0, 0, 0, 0, 0, 0, 0, 5, 10, 10, 10, 10, 10, 10, 5, -5, 0, 0, 0, 0, 0, 0, -5,
+                                         -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5,
+                                         -5, 0, 0, 0, 0, 0, 0, -5, 0, 0, 0, 5, 5, 0, 0, 0};
+          constexpr int8_t kQueenT[64] = {-20, -10, -10, -5, -5, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10,
+                                          -10, 0, 5, 5, 5, 5, 0, -10, -5, 0, 5, 5, 5, 5, 0, -5,
+                                          0, 0, 5, 5, 5, 5, 0, -5, -10, 5, 5, 5, 5, 5, 0, -10,
+                                          -10, 0, 5, 0, 0, 0, 0, -10, -20, -10, -10, -5, -5, -10, -10, -20};
+          constexpr int8_t kKingT[64] = {-30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+                                         -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+                                         -20, -30, -30, -40, -40, -30, -30, -20, -10, -20, -20, -20, -20, -20, -20, -10,
+                                         20, 20, 0, 0, 0, 0, 20, 20, 20, 30, 10, 0, 0, 10, 30, 20};
+
+          inline int Table(int type, int idx) {
+              switch (type) {
+                  case kPawn: return kPawnT[idx];
+                  case kKnight: return kKnightT[idx];
+                  case kBishop: return kBishopT[idx];
+                  case kRook: return kRookT[idx];
+                  case kQueen: return kQueenT[idx];
+                  default: return kKingT[idx];
+              }
+          }
+
+          // score for the side to move
+          inline int Eval(const Position& p) {
+              int sc = 0;
+              for (int i = 0; i < 64; ++i) {
+                  const int8_t v = p.b[i];
+                  if (v == 0) continue;
+                  const int type = v > 0 ? v : -v;
+                  const int idx = v > 0 ? i : (7 - i / 8) * 8 + i % 8;   // mirror rows for black
+                  const int val = kVal[type] + Table(type, idx);
+                  sc += v > 0 ? val : -val;
+              }
+              return p.white_to_move ? sc : -sc;
+          }
+
+          struct Search {
+              long nodes = 0, budget = 0;
+              bool stop = false;
+              uint32_t rng = 12345;
+              int noise = 0;         // random points added to root moves (weaker play)
+
+              int MoveScore(const Position& p, const Move& m) const {
+                  const int8_t cap = p.b[m.to];
+                  int s = 0;
+                  if (cap != 0) {
+                      const int ct = cap > 0 ? cap : -cap;
+                      const int8_t pc = p.b[m.from];
+                      const int pt = pc > 0 ? pc : -pc;
+                      s += 10 * kVal[ct] - kVal[pt] / 10 + 1000;
+                  }
+                  if (m.promo) s += kVal[m.promo] + 800;
+                  return s;
+              }
+
+              void Sort(const Position& p, Move* mv, int n) const {
+                  int16_t sc[kMaxMoves];
+                  for (int i = 0; i < n; ++i) sc[i] = MoveScore(p, mv[i]);
+                  for (int i = 1; i < n; ++i) {   // insertion sort, high scores first
+                      const Move m = mv[i];
+                      const int16_t s = sc[i];
+                      int j = i - 1;
+                      while (j >= 0 && sc[j] < s) {
+                          mv[j + 1] = mv[j];
+                          sc[j + 1] = sc[j];
+                          --j;
+                      }
+                      mv[j + 1] = m;
+                      sc[j + 1] = s;
+                  }
+              }
+
+              int Quiesce(const Position& p, int alpha, int beta, int qd) {
+                  ++nodes;
+                  const int stand = Eval(p);
+                  if (stand >= beta) return stand;
+                  if (qd <= 0) return stand;
+                  if (stand > alpha) alpha = stand;
+                  Move mv[kMaxMoves];
+                  int n = GenPseudo(p, mv);
+                  // captures only
+                  int k = 0;
+                  for (int i = 0; i < n; ++i) {
+                      if (p.b[mv[i].to] != 0 || mv[i].promo != 0 || (mv[i].to == p.ep && (p.b[mv[i].from] == kPawn || p.b[mv[i].from] == -kPawn))) {
+                          mv[k++] = mv[i];
+                      }
+                  }
+                  Sort(p, mv, k);
+                  const bool white = p.white_to_move;
+                  for (int i = 0; i < k; ++i) {
+                      Position q = p;
+                      Apply(q, mv[i]);
+                      if (InCheck(q, white)) continue;
+                      const int sc = -Quiesce(q, -beta, -alpha, qd - 1);
+                      if (sc >= beta) return sc;
+                      if (sc > alpha) alpha = sc;
+                      if (nodes > budget) {
+                          stop = true;
+                          break;
+                      }
+                  }
+                  return alpha;
+              }
+
+              int Negamax(const Position& p, int depth, int alpha, int beta, int ply) {
+                  ++nodes;
+                  if (nodes > budget) {
+                      stop = true;
+                      return 0;
+                  }
+                  Move mv[kMaxMoves];
+                  int n = GenPseudo(p, mv);
+                  Sort(p, mv, n);
+                  const bool white = p.white_to_move;
+                  int legal = 0;
+                  int best = -1000000;
+                  if (depth <= 0) return Quiesce(p, alpha, beta, 4);
+                  for (int i = 0; i < n; ++i) {
+                      Position q = p;
+                      Apply(q, mv[i]);
+                      if (InCheck(q, white)) continue;
+                      ++legal;
+                      const int sc = -Negamax(q, depth - 1, -beta, -alpha, ply + 1);
+                      if (stop) return 0;
+                      if (sc > best) best = sc;
+                      if (sc > alpha) alpha = sc;
+                      if (alpha >= beta) break;
+                  }
+                  if (legal == 0) return InCheck(p, white) ? -100000 + ply : 0;
+                  if (p.halfmove >= 100) return 0;
+                  return best;
+              }
+          };
+
+          }  // namespace detail
+
+          // Picks a move for the side to move. level 1 easy, 2 medium, 3 hard. Returns false when there is no legal move.
+          inline bool BestMove(const Position& p, int level, Move& out, uint32_t seed = 1, void (*yield_fn)() = nullptr) {
+              Move mv[kMaxMoves];
+              const int n = GenLegal(p, mv);
+              if (n == 0) return false;
+              detail::Search s;
+              s.rng = seed * 2654435761u + 12345u;
+              const int depth = level <= 1 ? 1 : (level == 2 ? 2 : 3);
+              s.budget = level <= 1 ? 4000 : (level == 2 ? 30000 : 100000);
+              s.noise = level <= 1 ? 120 : (level == 2 ? 15 : 0);
+              s.Sort(p, mv, n);
+              int best_sc = -1000000;
+              int best_i = 0;
+              for (int i = 0; i < n; ++i) {
+                  if (yield_fn != nullptr) yield_fn();   // lets the RTOS idle task run between root moves
+                  Position q = p;
+                  Apply(q, mv[i]);
+                  s.stop = false;
+                  int sc = -s.Negamax(q, depth - 1, -1000000, 1000000, 1);
+                  if (s.stop && i > 0) break;   // out of budget: keep the best move found so far
+                  if (s.noise > 0) {
+                      s.rng = s.rng * 1664525u + 1013904223u;
+                      sc += static_cast<int>((s.rng >> 16) % static_cast<uint32_t>(s.noise));
+                  }
+                  if (sc > best_sc) {
+                      best_sc = sc;
+                      best_i = i;
+                  }
+              }
+              out = mv[best_i];
+              return true;
+          }
+
+          }  // namespace chess
+          """, encoding="utf-8")
+
+          (main / "display" / "flappy.h").write_text(r"""#pragma once
+          // Flappy Bird rules: one bird, pipes scrolling to the left. No dependencies, tested on a PC.
+          #include <cstdint>
+
+          namespace flappy {
+
+          constexpr float kW = 360.0f, kH = 360.0f;
+          constexpr float kBirdX = 100.0f;
+          constexpr float kBirdR = 12.0f;
+          constexpr float kGravity = 900.0f;      // px/s^2
+          constexpr float kFlap = -300.0f;        // px/s
+          constexpr float kSpeed = 110.0f;        // pipes, px/s
+          constexpr float kPipeW = 46.0f;
+          constexpr float kGap = 104.0f;
+          constexpr float kSpacing = 170.0f;      // distance between two pipes
+          constexpr int kPipes = 4;
+          constexpr float kTop = 38.0f, kBottom = 322.0f;   // ceiling / ground inside the round display
+
+          struct Pipe {
+              float x = 0;      // left edge
+              float gap_y = 0;  // centre of the gap
+              bool scored = false;
+          };
+
+          struct Game {
+              float y = 180, vy = 0;
+              Pipe pipes[kPipes];
+              int score = 0;
+              int best = 0;
+              int state = 0;    // 0 ready, 1 playing, 2 dead
+              uint32_t rng = 7;
+              float t = 0;      // seconds since the start (wing animation)
+
+              uint32_t Next() {
+                  rng = rng * 1664525u + 1013904223u;
+                  return rng >> 8;
+              }
+              float GapY() { return kTop + 30.0f + kGap / 2 + static_cast<float>(Next() % 1000) / 1000.0f * (kBottom - kTop - 60.0f - kGap); }
+
+              void Reset(uint32_t seed) {
+                  rng = seed * 747796405u + 2891336453u;
+                  y = 180;
+                  vy = 0;
+                  score = 0;
+                  state = 0;
+                  t = 0;
+                  for (int i = 0; i < kPipes; ++i) {
+                      pipes[i].x = 380.0f + i * kSpacing;
+                      pipes[i].gap_y = GapY();
+                      pipes[i].scored = false;
+                  }
+              }
+
+              void Tap() {
+                  if (state == 0) state = 1;
+                  if (state == 1) vy = kFlap;
+              }
+
+              // advances by dt seconds
+              void Step(float dt) {
+                  t += dt;
+                  if (state == 0) {
+                      y = 180 + 8.0f * ((static_cast<int>(t * 4) & 1) ? 1 : -1) * 0.5f;
+                      return;
+                  }
+                  if (state == 2) {
+                      if (y < kBottom - kBirdR) {   // the dead bird falls
+                          vy += kGravity * dt;
+                          y += vy * dt;
+                          if (y > kBottom - kBirdR) y = kBottom - kBirdR;
+                      }
+                      return;
+                  }
+                  vy += kGravity * dt;
+                  y += vy * dt;
+                  float far_x = 0;
+                  for (int i = 0; i < kPipes; ++i) {
+                      pipes[i].x -= kSpeed * dt;
+                      if (pipes[i].x > far_x) far_x = pipes[i].x;
+                  }
+                  for (int i = 0; i < kPipes; ++i) {
+                      if (pipes[i].x + kPipeW < 0) {
+                          pipes[i].x = far_x + kSpacing;
+                          pipes[i].gap_y = GapY();
+                          pipes[i].scored = false;
+                          far_x = pipes[i].x;
+                      }
+                      if (!pipes[i].scored && pipes[i].x + kPipeW < kBirdX - kBirdR) {
+                          pipes[i].scored = true;
+                          ++score;
+                          if (score > best) best = score;
+                      }
+                      const float bx = kBirdX;
+                      if (bx + kBirdR > pipes[i].x && bx - kBirdR < pipes[i].x + kPipeW) {
+                          if (y - kBirdR < pipes[i].gap_y - kGap / 2 || y + kBirdR > pipes[i].gap_y + kGap / 2) {
+                              state = 2;
+                              vy = 0;
+                          }
+                      }
+                  }
+                  if (y + kBirdR >= kBottom) {
+                      y = kBottom - kBirdR;
+                      state = 2;
+                      vy = 0;
+                  }
+                  if (y - kBirdR <= kTop) {
+                      y = kTop + kBirdR;
+                      if (vy < 0) vy = 0;
+                  }
+              }
+          };
+
+          }  // namespace flappy
+          """, encoding="utf-8")
+
 
           # ---------------------------------------------------------------- build files
           edit(main / "CMakeLists.txt", [(
@@ -7246,7 +8287,8 @@ jobs:
               '                    "display/lvgl_display/music_font_cur.c"\n'
               '                    "display/lvgl_display/music_font_loc.c"\n'
               '                    "display/lvgl_display/music_font_locr.c"\n'
-              '                    "display/lvgl_display/music_font_ico.c"')])
+              '                    "display/lvgl_display/music_font_ico.c"\n'
+              '                    "display/lvgl_display/music_font_chess.c"')])
 
           # ---------------------------------------------------------------- display interface
           edit(main / "display" / "display.h", [
