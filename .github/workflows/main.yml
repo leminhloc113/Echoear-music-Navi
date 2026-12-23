@@ -6383,7 +6383,8 @@ jobs:
                   gm.ai_level = gm.level;
                   gm.ai_id = gm.game_id;
                   gm.ai.store(1);
-                  if (xTaskCreate(AiTask, "chess_ai", 20480, nullptr, 3, nullptr) != pdPASS) {
+                  if (xTaskCreate(AiTask, "chess_ai", 12288, nullptr, 3, nullptr) != pdPASS &&
+                      xTaskCreate(AiTask, "chess_ai", 9216, nullptr, 3, nullptr) != pdPASS) {
                       gm.ai.store(0);
                       ChessStatus("Máy không chạy được");
                   }
@@ -7542,11 +7543,12 @@ jobs:
                           was_listening = true;
                           listen_start = now_ms;
                       }
-                      if (g_panel.load()) {
+                      if (g_panel.load() && !panel_ui::GameActive()) {
                           listen_start = now_ms;   // the user is busy with the settings panel: do not close the chat
                       }
                       const int64_t act = std::max<int64_t>(listen_start, music_media::ChatActivityMs().load());
-                      if (kCloseQuietChat && !music && now_ms - act >= kChatIdleMs) {
+                      // while a game is open, a chat that nobody talks in (room noise woke it) is closed after 7 s, the game stays
+                      if ((kCloseQuietChat || (g_panel.load() && panel_ui::GameActive())) && !music && now_ms - act >= kChatIdleMs) {
                           listen_start = now_ms;
                           ESP_LOGI(TAG, "no conversation for %d s, leaving the chat", kChatIdleMs / 1000);
                           app.CloseAudioChannelForMusic();
@@ -7567,7 +7569,8 @@ jobs:
                   }
                   want_ms += elapsed_ms;
                   if (!g_visible.load()) {
-                      if (want_ms >= kShowAfterIdleMs) {
+                      // never raise the clock over an open panel or game: it would cover it (the game kept running unseen)
+                      if (want_ms >= kShowAfterIdleMs && !g_panel.load()) {
                           DoShow();
                           last_ss = -1;
                           seen_wx = 0;
@@ -7843,10 +7846,14 @@ jobs:
           }
 
           // pseudo-legal moves of the side to move (the king may be left in check); returns the count
-          inline int GenPseudo(const Position& p, Move* out) {
+          constexpr int kMaxMoves = 256;
+          constexpr int kSearchMoves = 96;   // search buffers are small (the AI task has a small stack); rare surplus moves are dropped
+
+          inline int GenPseudo(const Position& p, Move* out, int cap = kMaxMoves) {
               int n = 0;
               const int s = Sign(p);
               auto add = [&](int from, int to, int promo = 0) {
+                  if (n >= cap) return;
                   out[n].from = static_cast<uint8_t>(from);
                   out[n].to = static_cast<uint8_t>(to);
                   out[n].promo = static_cast<int8_t>(promo);
@@ -7936,8 +7943,6 @@ jobs:
               }
               return n;
           }
-
-          constexpr int kMaxMoves = 256;
 
           // legal moves of the side to move; returns the count
           inline int GenLegal(const Position& p, Move* out) {
@@ -8041,8 +8046,7 @@ jobs:
                   return s;
               }
 
-              void Sort(const Position& p, Move* mv, int n) const {
-                  int16_t sc[kMaxMoves];
+              void Sort(const Position& p, Move* mv, int n, int16_t* sc) const {
                   for (int i = 0; i < n; ++i) sc[i] = MoveScore(p, mv[i]);
                   for (int i = 1; i < n; ++i) {   // insertion sort, high scores first
                       const Move m = mv[i];
@@ -8064,8 +8068,9 @@ jobs:
                   if (stand >= beta) return stand;
                   if (qd <= 0) return stand;
                   if (stand > alpha) alpha = stand;
-                  Move mv[kMaxMoves];
-                  int n = GenPseudo(p, mv);
+                  Move mv[kSearchMoves];
+                  int16_t sc[kSearchMoves];
+                  int n = GenPseudo(p, mv, kSearchMoves);
                   // captures only
                   int k = 0;
                   for (int i = 0; i < n; ++i) {
@@ -8073,7 +8078,7 @@ jobs:
                           mv[k++] = mv[i];
                       }
                   }
-                  Sort(p, mv, k);
+                  Sort(p, mv, k, sc);
                   const bool white = p.white_to_move;
                   for (int i = 0; i < k; ++i) {
                       Position q = p;
@@ -8096,9 +8101,10 @@ jobs:
                       stop = true;
                       return 0;
                   }
-                  Move mv[kMaxMoves];
-                  int n = GenPseudo(p, mv);
-                  Sort(p, mv, n);
+                  Move mv[kSearchMoves];
+                  int16_t sc[kSearchMoves];
+                  int n = GenPseudo(p, mv, kSearchMoves);
+                  Sort(p, mv, n, sc);
                   const bool white = p.white_to_move;
                   int legal = 0;
                   int best = -1000000;
@@ -8132,7 +8138,8 @@ jobs:
               const int depth = level <= 1 ? 1 : (level == 2 ? 2 : 3);
               s.budget = level <= 1 ? 4000 : (level == 2 ? 30000 : 100000);
               s.noise = level <= 1 ? 120 : (level == 2 ? 15 : 0);
-              s.Sort(p, mv, n);
+              int16_t rsc[kMaxMoves];
+              s.Sort(p, mv, n, rsc);
               int best_sc = -1000000;
               int best_i = 0;
               for (int i = 0; i < n; ++i) {
@@ -8455,6 +8462,25 @@ jobs:
                       [](const PropertyList& properties) -> ReturnValue {
                           nav_hub::SetMuted(!properties["enabled"].value<bool>());
                           return true;
+                      });
+
+              AddTool("self.memory.status",
+                      "Report the device memory: free internal RAM (fast, needed for task stacks, Wi-Fi and audio), the largest free "
+                      "internal block, the lowest internal RAM ever reached since boot, and free external PSRAM, all in kilobytes. "
+                      "Use it when the user asks how much memory the device has left or whether it is running low on memory. "
+                      "Answer in Vietnamese, in words.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          char b[200];
+                          snprintf(b, sizeof(b),
+                                   "{\\"internal_free_kb\\":%u,\\"internal_largest_block_kb\\":%u,\\"internal_min_ever_kb\\":%u,"
+                                   "\\"psram_free_kb\\":%u,\\"psram_largest_block_kb\\":%u}",
+                                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                                   static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+                          return std::string(b);
                       });
 
               AddTool("self.wifi.enter_config_mode",
