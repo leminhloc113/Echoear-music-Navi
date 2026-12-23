@@ -4273,6 +4273,9 @@ jobs:
           void Tick();       // called once per second from the main loop; starts the tasks on the first call
           bool Active();     // a route is being followed (the screen must not go to sleep)
           bool Visible();    // the navigation screen is up
+          bool Muted();      // the spoken guidance is switched off
+          void SetMuted(bool muted);   // switch the spoken guidance off / on (kept in flash)
+          bool TapMute(int x, int y);  // a tap on the navigation screen: true when it hit the voice button (toggles it)
           }  // namespace nav_hub
           """, encoding="utf-8")
           (main / "nav_hub.cc").write_text(r"""#include "nav_hub.h"
