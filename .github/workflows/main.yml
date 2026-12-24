@@ -1,4 +1,4 @@
-name: Build EchoEar v49 + Hub 12 (PSRAM net, battery log)
+name: Build EchoEar v50 + Hub 13 (battery voltage fix, RAM log, idle redraw)
 
 on:
   workflow_dispatch:
@@ -1729,9 +1729,13 @@ jobs:
                   "// Music / video mode: the emote engine keeps running but its flushes are swallowed, and the private LVGL\n"
                   "// display owns the panel. Every transfer completion is routed to whoever started it.\n"
                   "static std::atomic<bool> s_music_mode{false};\n"
-                  "static std::atomic<lv_display_t*> s_lv_pending{nullptr};\n\n"
+                  "static std::atomic<lv_display_t*> s_lv_pending{nullptr};\n"
+                  "static std::atomic<bool> s_blank_wait{false};   // a black-fill strip is in flight (see BlankPanel)\n\n"
                   "static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,\n"
                   "                           esp_lcd_panel_io_event_data_t* const edata, void* user_ctx) {\n"
+                  "    if (s_blank_wait.exchange(false)) {\n"
+                  "        return false;\n"
+                  "    }\n"
                   "    lv_display_t* lvd = s_lv_pending.exchange(nullptr);\n"
                   "    if (lvd != nullptr) {\n"
                   "        lv_display_flush_ready(lvd);\n"
@@ -4712,6 +4716,47 @@ jobs:
           static std::atomic<bool> s_nav_on{false};      // the navigation screen is up (it is drawn above the music screen)
 
           // Hand the panel back to the emote engine; `hide` hides the screen that was owning it.
+          // Paint the whole panel black before the emote engine takes it back: the engine only repaints what it draws,
+          // so pixels of the idle screen (ring arcs, temperature) would stay behind the chat face.
+          static void BlankPanel() {
+              if (s_lv_panel == nullptr || s_lv_disp == nullptr) {
+                  return;
+              }
+              const int w = lv_display_get_horizontal_resolution(s_lv_disp);
+              const int h = lv_display_get_vertical_resolution(s_lv_disp);
+              int rows = 8;
+              uint16_t* buf = nullptr;
+              while (rows >= 2) {
+                  buf = static_cast<uint16_t*>(heap_caps_calloc(static_cast<size_t>(w) * rows, 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                  if (buf != nullptr) {
+                      break;
+                  }
+                  rows /= 2;
+              }
+              if (buf == nullptr) {
+                  return;
+              }
+              bool clean = true;
+              for (int yy = 0; yy < h && clean; yy += rows) {
+                  const int y2 = (yy + rows < h) ? (yy + rows) : h;
+                  s_blank_wait.store(true);
+                  if (esp_lcd_panel_draw_bitmap(s_lv_panel, 0, yy, w, y2, buf) != ESP_OK) {
+                      s_blank_wait.store(false);
+                      break;
+                  }
+                  const int64_t t0 = esp_timer_get_time();
+                  while (s_blank_wait.load() && esp_timer_get_time() - t0 < 30000) {
+                      taskYIELD();
+                  }
+                  if (s_blank_wait.exchange(false)) {
+                      clean = false;   // the transfer did not report back: keep the buffer (leak) rather than free it under DMA
+                  }
+              }
+              if (clean) {
+                  heap_caps_free(buf);
+              }
+          }
+
           static void ReleasePanel(emote_handle_t handle, void (*hide)()) {
               s_lv_run.store(false);
               xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);  // waits for a render pass in progress
@@ -4719,6 +4764,9 @@ jobs:
               xSemaphoreGiveRecursive(s_lv_mtx);
               for (int i = 0; i < 50 && s_lv_pending.load() != nullptr; ++i) {
                   vTaskDelay(pdMS_TO_TICKS(10));
+              }
+              if (hide == idle_ui::Hide) {
+                  BlankPanel();
               }
               s_music_mode.store(false);
               if (handle != nullptr) {
@@ -6997,7 +7045,9 @@ jobs:
           #include <string>
 
           #include <cJSON.h>
+          #include <esp_heap_caps.h>
           #include <esp_log.h>
+          #include "sdkconfig.h"
           #include <esp_timer.h>
           #include <freertos/FreeRTOS.h>
           #include <freertos/queue.h>
@@ -7022,6 +7072,13 @@ jobs:
           #include <wifi_manager.h>
 
           #define TAG "IdleHub"
+
+          // raw fuel-gauge readings, written by the esp-vocat board file (-1 = not read yet)
+          extern volatile int g_ev_batt_chip;   // gauge's own state of charge, %
+          extern volatile int g_ev_batt_mv;     // battery voltage, mV (average of the last samples)
+          extern volatile int g_ev_batt_ma;     // instantaneous current, mA (negative = discharging)
+          extern volatile int g_ev_batt_rc;     // gauge RemainingCapacity register (raw)
+          extern volatile int g_ev_batt_fcc;    // gauge FullChargeCapacity register (raw)
 
           namespace idle_hub {
           namespace {
@@ -7134,16 +7191,31 @@ jobs:
           }
 
           bool Fetch() {
-              // the battery percent and charge flags ride along (once a minute) so the phone can log them: ?bl=<percent>&bc=<charging>&bd=<discharging>
+              // once a minute the battery (shown %, gauge %, raw voltage/current) and the memory state ride along so the phone can log them
               std::string query;
               {
+                  char b[260];
+                  int n = 0;
                   int level = 0;
                   bool charging = false, discharging = false;
                   if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
-                      char b[48];
-                      snprintf(b, sizeof(b), "?bl=%d&bc=%d&bd=%d", level, charging ? 1 : 0, discharging ? 1 : 0);
-                      query = b;
+                      n += snprintf(b + n, sizeof(b) - n, "?bl=%d&bc=%d&bd=%d&bg=%d&mv=%d&ma=%d&rc=%d&fc=%d", level, charging ? 1 : 0,
+                                    discharging ? 1 : 0, g_ev_batt_chip, g_ev_batt_mv, g_ev_batt_ma, g_ev_batt_rc, g_ev_batt_fcc);
+                  } else {
+                      n += snprintf(b + n, sizeof(b) - n, "?x=1");
                   }
+          #ifdef CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL
+                  const int ai = CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL;
+          #else
+                  const int ai = -1;
+          #endif
+                  snprintf(b + n, sizeof(b) - n, "&mi=%u&ml=%u&mn=%u&ps=%u&pl=%u&ai=%d",
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                           static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+                           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024), ai);
+                  query = b;
               }
               const std::string url = Base() + "/weather" + query;
               auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
@@ -8572,6 +8644,76 @@ jobs:
           edit(main / "boards" / "espressif" / "esp-vocat" / "config.json", [(
               '"CONFIG_FLASH_EXPRESSION_ASSETS=y"',
               '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y"')])
+          # ---- battery: the percent comes from a TI fuel gauge (BQ27220, address 0x55) that reports far too low at the low end.
+          #      Log its raw voltage/current and, while discharging, show a percent computed from the cell voltage instead.
+          edit(main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc", [
+              ("class Charge : public I2cDevice {\npublic:\n",
+               r"""// raw fuel-gauge values for the idle hub's once-a-minute log (-1 = not read yet)
+          volatile int g_ev_batt_chip = -1;
+          volatile int g_ev_batt_mv = -1;
+          volatile int g_ev_batt_ma = 0;
+          volatile int g_ev_batt_rc = -1;
+          volatile int g_ev_batt_fcc = -1;
+
+          // resting-voltage curve of a 1S Li-ion cell (mV -> %), a generic table, not measured on this cell
+          static int VoltToPercent(int mv) {
+              static const int kT[][2] = {{4200, 100}, {4150, 95}, {4110, 90}, {4080, 85}, {4020, 80}, {3980, 75}, {3950, 70},
+                                          {3910, 65},  {3870, 60}, {3850, 55}, {3840, 50}, {3820, 45}, {3800, 40}, {3790, 35},
+                                          {3770, 30},  {3750, 25}, {3730, 20}, {3710, 15}, {3690, 10}, {3610, 5},  {3500, 2},
+                                          {3300, 0}};
+              const int n = sizeof(kT) / sizeof(kT[0]);
+              if (mv >= kT[0][0]) return 100;
+              if (mv <= kT[n - 1][0]) return 0;
+              for (int i = 1; i < n; ++i) {
+                  if (mv >= kT[i][0]) {
+                      const int dv = kT[i - 1][0] - kT[i][0];
+                      return kT[i][1] + (kT[i - 1][1] - kT[i][1]) * (mv - kT[i][0]) / dv;
+                  }
+              }
+              return 0;
+          }
+
+          class Charge : public I2cDevice {
+          public:
+          """),
+              ("        ESP_ERROR_CHECK(temperature_sensor_get_celsius(temp_sensor, &tsens_value));\n        std::lock_guard<std::mutex> lock(sample_mutex_);\n        level_ = level;\n",
+               r"""        ESP_ERROR_CHECK(temperature_sensor_get_celsius(temp_sensor, &tsens_value));
+                  const bool dsg = (status & kBatteryStatusDsg) != 0;
+                  const bool charge_now = !dsg || static_cast<int16_t>(average) > kChargingCurrentMa ||
+                                          static_cast<int16_t>(current) > kChargingCurrentMa;
+                  g_ev_batt_chip = level;
+                  g_ev_batt_ma = static_cast<int16_t>(current);
+                  if ((upd_count_++ % 10) == 0 && cap_fail_ < 3) {   // capacity registers, read rarely (unverified meaning)
+                      uint16_t rc_raw = 0, fcc_raw = 0;
+                      if (ReadWord(0x10, rc_raw) && ReadWord(0x12, fcc_raw)) {
+                          g_ev_batt_rc = rc_raw;
+                          g_ev_batt_fcc = fcc_raw;
+                      } else {
+                          ++cap_fail_;
+                      }
+                  }
+                  int shown = level;
+                  uint16_t mv_raw = 0;
+                  if (ReadWord(kRegVoltage, mv_raw) && mv_raw > 2500 && mv_raw < 4600) {
+                      mv_hist_[mv_pos_ % 8] = mv_raw;
+                      ++mv_pos_;
+                      const int cnt = mv_pos_ < 8 ? mv_pos_ : 8;
+                      int sum = 0;
+                      for (int i = 0; i < cnt; ++i) sum += mv_hist_[i];
+                      const int avg_mv = sum / cnt;
+                      g_ev_batt_mv = avg_mv;
+                      if (!charge_now) {
+                          shown = VoltToPercent(avg_mv);   // discharging: the gauge's own percent is not trusted
+                      }
+                  }
+                  std::lock_guard<std::mutex> lock(sample_mutex_);
+                  level_ = shown;
+          """),
+              ("    int64_t next_error_log_ms_ = 0;\n};\n\nclass Cst816s",
+               "    int64_t next_error_log_ms_ = 0;\n    int mv_hist_[8] = {0};\n    int mv_pos_ = 0;\n    int upd_count_ = 0;\n    int cap_fail_ = 0;\n};\n\nclass Cst816s"),
+          ])
+          print("battery patched OK")
+
           print("config patched OK")
           PYEOF
 
@@ -8585,5 +8727,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v49-firmware
+          name: echoear-v50-firmware
           path: src/build/merged-binary.bin
