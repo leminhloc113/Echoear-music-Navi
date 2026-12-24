@@ -9047,7 +9047,7 @@ jobs:
                       a = int(255 * strength * fall * (1 - 0.55 * k) * nrng.uniform(0.55, 1.0))
                       if a < 8: continue
                       h = 0.8 + 0.9 * k
-                      gd.rounded_rectangle([(x-ln/2)*S, y*S, (x+ln/2)*S, (y+h)*S], radius=int(0.5*S), fill=col + (a,))
+                      gd.rectangle([(x-ln/2)*S, y*S, (x+ln/2)*S, (y+h)*S], fill=col + (a,))
               # soft column glow under the glints
               CG = Image.new('RGBA', (W, W), (0,0,0,0)); cd = ImageDraw.Draw(CG)
               cd.polygon([((cx-6*spread)*S, HOR*S), ((cx+6*spread)*S, HOR*S), ((cx+40*spread)*S, W), ((cx-40*spread)*S, W)], fill=col + (int(70*strength),))
