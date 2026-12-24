@@ -1,4 +1,4 @@
-name: Build EchoEar v48 + Hub 12 (idle screen)
+name: Build EchoEar v49 + Hub 12 (PSRAM net, battery log)
 
 on:
   workflow_dispatch:
@@ -3921,6 +3921,15 @@ jobs:
                       R(45, 44, 55, 68, 2, 0x1565C0);
                       break;
                   }
+                  case 119: {  // dangerous curve (Waze): warning triangle, black zigzag arrow
+                      T(50, 4, 99, 90, 1, 90, 0xE53935);
+                      T(50, 28, 81, 79, 19, 79, 0xFFEB3B);
+                      Line(58, 72, 58, 62, 5, 0x212121);
+                      Line(58, 62, 42, 54, 5, 0x212121);
+                      Line(42, 54, 54, 46, 5, 0x212121);
+                      T(54, 36, 46, 49, 64, 49, 0x212121);
+                      break;
+                  }
                   case 114: {  // hospital (I.434): blue square, white cross
                       R(0, 0, 99, 99, 12, 0x1565C0, 4, 0xFFFFFF);
                       R(40, 18, 60, 82, 2, 0xFFFFFF);
@@ -5538,15 +5547,16 @@ jobs:
               lv_obj_add_event_cb(g.drop, DropDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.hum = MakeLabel(g.screen, &music_font_cur, 0xFFFFFF);
               lv_obj_set_pos(g.hum, 191, 100);
-              g.city = MakeLabel(g.screen, &music_font_loc, kGreenDark);
-              lv_obj_set_style_text_letter_space(g.city, -2, 0);
-              lv_obj_set_width(g.city, 176);
+              g.city = MakeLabel(g.screen, &music_font_cur, kGreenDark);   // bold 18 px: narrower than the 21 px weekday, same colour and weight
+              lv_obj_set_style_text_letter_space(g.city, -1, 0);
+              lv_obj_set_width(g.city, 150);
               lv_label_set_long_mode(g.city, LV_LABEL_LONG_SCROLL_CIRCULAR);
-              lv_obj_set_pos(g.city, 42, 130);
+              lv_obj_set_pos(g.city, 42, 132);
               g.wday = MakeLabel(g.screen, &music_font_loc, kYellow);
-              lv_obj_set_width(g.wday, 90);
+              lv_obj_set_width(g.wday, 122);                                // wide enough for "Chủ Nhật"; clip, never wrap to a second line
+              lv_label_set_long_mode(g.wday, LV_LABEL_LONG_CLIP);
               lv_obj_set_style_text_align(g.wday, LV_TEXT_ALIGN_RIGHT, 0);
-              lv_obj_set_pos(g.wday, 228, 130);
+              lv_obj_set_pos(g.wday, 196, 130);
 
               HLine(g.screen, 42, 158, 276);
 
@@ -5776,6 +5786,8 @@ jobs:
           #include <atomic>
           #include <freertos/FreeRTOS.h>
           #include <freertos/task.h>
+          #include <freertos/idf_additions.h>
+          #include <esp_heap_caps.h>
           #include <esp_timer.h>
           #include "settings.h"
           #include "chess.h"
@@ -6358,12 +6370,32 @@ jobs:
 
           void AiYield() { vTaskDelay(1); }
 
+          TaskHandle_t g_ai_task = nullptr;
+
+          // One long-lived task with its stack in external RAM (internal RAM is scarce): it sleeps until a search is requested.
           void AiTask(void*) {
-              chess::Move m;
-              const bool ok = chess::BestMove(gm.ai_pos, gm.ai_level, m, static_cast<uint32_t>(esp_timer_get_time()), AiYield);
-              gm.ai_move = m;
-              gm.ai.store(ok ? 2 : 3);
-              vTaskDelete(nullptr);
+              for (;;) {
+                  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                  chess::Move m;
+                  const bool ok =
+                      chess::BestMove(gm.ai_pos, gm.ai_level, m, static_cast<uint32_t>(esp_timer_get_time()), AiYield);
+                  gm.ai_move = m;
+                  gm.ai.store(ok ? 2 : 3);
+              }
+          }
+
+          bool AiStart() {
+              if (g_ai_task == nullptr) {
+                  if (xTaskCreateWithCaps(AiTask, "chess_ai", 32768, nullptr, 3, &g_ai_task, MALLOC_CAP_SPIRAM) != pdPASS) {
+                      g_ai_task = nullptr;
+                      if (xTaskCreate(AiTask, "chess_ai", 12288, nullptr, 3, &g_ai_task) != pdPASS) {
+                          g_ai_task = nullptr;
+                          return false;
+                      }
+                  }
+              }
+              xTaskNotifyGive(g_ai_task);
+              return true;
           }
 
           // after any move: decide what comes next
@@ -6383,8 +6415,7 @@ jobs:
                   gm.ai_level = gm.level;
                   gm.ai_id = gm.game_id;
                   gm.ai.store(1);
-                  if (xTaskCreate(AiTask, "chess_ai", 12288, nullptr, 3, nullptr) != pdPASS &&
-                      xTaskCreate(AiTask, "chess_ai", 9216, nullptr, 3, nullptr) != pdPASS) {
+                  if (!AiStart()) {
                       gm.ai.store(0);
                       ChessStatus("Máy không chạy được");
                   }
@@ -7103,7 +7134,18 @@ jobs:
           }
 
           bool Fetch() {
-              const std::string url = Base() + "/weather";
+              // the battery percent and charge flags ride along (once a minute) so the phone can log them: ?bl=<percent>&bc=<charging>&bd=<discharging>
+              std::string query;
+              {
+                  int level = 0;
+                  bool charging = false, discharging = false;
+                  if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
+                      char b[48];
+                      snprintf(b, sizeof(b), "?bl=%d&bc=%d&bd=%d", level, charging ? 1 : 0, discharging ? 1 : 0);
+                      query = b;
+                  }
+              }
+              const std::string url = Base() + "/weather" + query;
               auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
               http->SetTimeout(4000);
               if (!http->Open("GET", url)) {
@@ -8525,6 +8567,12 @@ jobs:
           """),
           ])
           print("idle screen patched OK")
+
+          # allow task stacks in external RAM (the chess search task uses one, internal RAM is scarce)
+          edit(main / "boards" / "espressif" / "esp-vocat" / "config.json", [(
+              '"CONFIG_FLASH_EXPRESSION_ASSETS=y"',
+              '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y"')])
+          print("config patched OK")
           PYEOF
 
 
@@ -8537,5 +8585,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v48-firmware
+          name: echoear-v49-firmware
           path: src/build/merged-binary.bin
