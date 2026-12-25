@@ -1,4 +1,4 @@
-name: Build EchoEar v51 + Hub 14 (idle scenes + gradient ring, mute button, music shade)
+name: Build EchoEar v52 + Hub 14 (v50 idle screen, battery from corrected voltage, own countdown, slower nav polling)
 
 on:
   workflow_dispatch:
@@ -2730,11 +2730,11 @@ jobs:
                   uint8_t* tmp = static_cast<uint8_t*>(heap_caps_malloc(music_media::kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                   if (tmp != nullptr) {
                       bool got = false;
-                      for (int tr = 0; tr < 3 && !got && s_seq.load() == my_seq; ++tr) {
+                      for (int tr = 0; tr < 30 && !got && s_seq.load() == my_seq; ++tr) {   // the server may need several seconds to prepare the picture
                           got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", tmp,
                                                  music_media::kCoverBytes);
                           if (!got) {
-                              vTaskDelay(pdMS_TO_TICKS(300));
+                              vTaskDelay(pdMS_TO_TICKS(1000));
                           }
                       }
                       if (got && s_seq.load() == my_seq) {
@@ -4420,7 +4420,7 @@ jobs:
           bool Fetch(nav_ui::State& st) {
               const std::string url = NavBase() + "/nav/state";
               auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
-              http->SetTimeout(2500);
+              http->SetTimeout(2000);
               auto opened = http->Open("GET", url);
               if (!opened) {
                   return false;
@@ -4444,7 +4444,7 @@ jobs:
               int fails = 0;
               for (;;) {
                   const bool active = g_active.load();
-                  int wait_ms = active ? 1000 : (fails > 3 ? 10000 : 2000);
+                  int wait_ms = active ? 1000 : (fails > 3 ? 15000 : 6000);   // quiet: every 6 s (was 2 s), 15 s when the phone does not answer
                   if (NetworkUsable(Application::GetInstance().GetDeviceState())) {
                       nav_ui::State st;
                       if (Fetch(st)) {
@@ -4461,7 +4461,7 @@ jobs:
                               ++g_seq;
                           }
                           if (fails >= 4 && !g_active.load()) {
-                              wait_ms = 10000;
+                              wait_ms = 15000;
                           }
                       }
                   }
@@ -5163,7 +5163,6 @@ jobs:
           #include <cstring>
           #include <string>
           #include "idle_ui.h"
-          #include "esp_heap_caps.h"
 
           extern "C" {
           extern const lv_font_t music_font_clock;  // DejaVu Sans Bold 72 px, digits and ":"
@@ -5174,25 +5173,21 @@ jobs:
           extern const lv_font_t music_font_loc;    // DejaVu Sans Bold 21 px, Vietnamese
           extern const lv_font_t music_font_cur;    // DejaVu Sans Bold 18 px, Vietnamese
           extern const lv_font_t music_font_time;   // DejaVu Sans 16 px, Vietnamese
-          extern const uint8_t idle_scene_data[6][64800];   // 6 backgrounds 180x180 RGB565 (generated at build time, kept in flash)
           }
 
           namespace {
 
           constexpr float kPi = 3.14159265f;
-          constexpr uint32_t kCyan = 0x19EEFF;
-          constexpr uint32_t kGreenDark = 0x19F2FF;   // province name (cyan, as in the reference picture)
-          constexpr uint32_t kYellowDark = 0xFFF010;  // lunar date
-          constexpr uint32_t kYellow = 0xFFF010;      // weekday and days to the holiday
+          constexpr uint32_t kCyan = 0x00E5FF;
+          constexpr uint32_t kGreenDark = 0x00D43A;   // province name
+          constexpr uint32_t kYellowDark = 0xFFB300;  // lunar date
+          constexpr uint32_t kYellow = 0xFFD600;      // days to the holiday
           constexpr uint32_t kLine = 0x1E88E5;
-          constexpr uint32_t kRule = 0xCFF7FF;        // thin divider lines
-          enum Scene { kNight = 0, kDay, kRain, kEvening, kFog, kCloud, kSceneCount };
           constexpr int kIconBox = 74;
 
           struct Ui {
               lv_obj_t* screen = nullptr;
-              lv_obj_t* bg = nullptr;       // background picture (scene)
-              lv_obj_t* dot = nullptr;      // seconds marker on the ring
+              lv_obj_t* ring = nullptr;
               lv_obj_t* hm = nullptr;
               lv_obj_t* sec = nullptr;
               lv_obj_t* date = nullptr;
@@ -5216,12 +5211,9 @@ jobs:
               bool charging = false;
               bool wifi_ok = false;
               int wifi_bars = -1;
-              int scene = -1;
-              uint16_t* bgbuf = nullptr;    // 360x360 RGB565 in PSRAM
-              lv_image_dsc_t bgdsc{};
+              uint32_t cut = 0x000000;      // sky colour behind the moon
               std::string t_hm, t_sec, t_date, t_lunar, t_temp, t_hum, t_city, t_wday, t_batt, t_wifi, t_count, t_event;
               int last_ring = -1;
-              bool scene_failed = false;
           };
           Ui g;
 
@@ -5290,165 +5282,6 @@ jobs:
               lv_draw_arc(layer, &d);
           }
 
-          // crescent moon: the full disc minus a shifted disc, drawn as 1 px vertical strips so it works on any background
-          void Crescent(lv_layer_t* layer, float cx, float cy, float r, uint32_t col) {
-              const float cx2 = cx + r * 0.62f, cy2 = cy - r * 0.28f, r2 = r * 0.80f;
-              for (int x = I(cx - r); x <= I(cx + r); ++x) {
-                  const float dx = x + 0.5f - cx;
-                  const float a2 = r * r - dx * dx;
-                  if (a2 <= 0.0f) {
-                      continue;
-                  }
-                  const float a = sqrtf(a2);
-                  float top = cy - a, bot = cy + a;
-                  const float dx2 = x + 0.5f - cx2;
-                  const float b2 = r2 * r2 - dx2 * dx2;
-                  if (b2 > 0.0f) {
-                      const float b = sqrtf(b2);
-                      const float c0 = cy2 - b, c1 = cy2 + b;
-                      if (c0 > top) {
-                          Rect(layer, x, top, x, fminf(bot, c0), 0, col);
-                      }
-                      if (c1 < bot) {
-                          Rect(layer, x, fmaxf(top, c1), x, bot, 0, col);
-                      }
-                  } else {
-                      Rect(layer, x, top, x, bot, 0, col);
-                  }
-              }
-          }
-
-          // ---- scene background: 180x180 picture in flash -> 360x360 in PSRAM (bilinear), gradient ring painted into it ----
-          struct Stop { float deg; uint8_t r, g, b; };
-          const Stop kRingStops[] = {{0, 0, 240, 255}, {95, 0, 225, 255}, {135, 20, 140, 255}, {170, 20, 80, 235}, {215, 30, 70, 225},
-                                     {245, 110, 80, 250}, {272, 235, 90, 250}, {298, 255, 150, 255}, {318, 150, 120, 255},
-                                     {338, 20, 170, 255}, {360, 0, 240, 255}};
-
-          void RingColor(float deg, float* rgb) {
-              const int n = sizeof(kRingStops) / sizeof(kRingStops[0]);
-              for (int i = 1; i < n; ++i) {
-                  if (deg <= kRingStops[i].deg) {
-                      const Stop& a = kRingStops[i - 1];
-                      const Stop& b = kRingStops[i];
-                      const float t = (deg - a.deg) / (b.deg - a.deg);
-                      rgb[0] = a.r + (b.r - a.r) * t;
-                      rgb[1] = a.g + (b.g - a.g) * t;
-                      rgb[2] = a.b + (b.b - a.b) * t;
-                      return;
-                  }
-              }
-              rgb[0] = 0; rgb[1] = 240; rgb[2] = 255;
-          }
-
-          inline uint16_t SrcPx(const uint8_t* d, int x, int y) {
-              const uint8_t* p = d + (y * 180 + x) * 2;
-              return static_cast<uint16_t>(p[0] | (p[1] << 8));
-          }
-
-          void Upscale(const uint8_t* src, uint16_t* dst) {
-              for (int y = 0; y < 360; ++y) {
-                  const int iy = y >> 1;
-                  const int ya = (y & 1) ? iy : (iy > 0 ? iy - 1 : 0);          // the nearer source row has weight 3, the other 1
-                  const int yb = (y & 1) ? (iy < 179 ? iy + 1 : 179) : iy;
-                  const int wy_a = (y & 1) ? 3 : 1, wy_b = 4 - wy_a;
-                  for (int x = 0; x < 360; ++x) {
-                      const int ix = x >> 1;
-                      const int xa = (x & 1) ? ix : (ix > 0 ? ix - 1 : 0);
-                      const int xb = (x & 1) ? (ix < 179 ? ix + 1 : 179) : ix;
-                      const int wx_a = (x & 1) ? 3 : 1, wx_b = 4 - wx_a;
-                      const uint16_t p00 = SrcPx(src, xa, ya), p01 = SrcPx(src, xb, ya), p10 = SrcPx(src, xa, yb), p11 = SrcPx(src, xb, yb);
-                      const int w00 = wy_a * wx_a, w01 = wy_a * wx_b, w10 = wy_b * wx_a, w11 = wy_b * wx_b;
-                      const int r = (w00 * (p00 >> 11) + w01 * (p01 >> 11) + w10 * (p10 >> 11) + w11 * (p11 >> 11) + 8) >> 4;
-                      const int gg = (w00 * ((p00 >> 5) & 63) + w01 * ((p01 >> 5) & 63) + w10 * ((p10 >> 5) & 63) + w11 * ((p11 >> 5) & 63) + 8) >> 4;
-                      const int b = (w00 * (p00 & 31) + w01 * (p01 & 31) + w10 * (p10 & 31) + w11 * (p11 & 31) + 8) >> 4;
-                      dst[y * 360 + x] = static_cast<uint16_t>((r << 11) | (gg << 5) | b);
-                  }
-              }
-          }
-
-          void PaintRing(uint16_t* px) {
-              constexpr float kR0 = 171.0f, kHalf = 3.5f;
-              for (int y = 0; y < 360; ++y) {
-                  const float dy = y + 0.5f - 180.0f;
-                  for (int x = 0; x < 360; ++x) {
-                      const float dx = x + 0.5f - 180.0f;
-                      const float d2 = dx * dx + dy * dy;
-                      if (d2 < 150.0f * 150.0f || d2 > 182.0f * 182.0f) {
-                          continue;
-                      }
-                      const float rr = sqrtf(d2);
-                      const float e = fabsf(rr - kR0);
-                      float core = kHalf + 0.5f - e;
-                      core = core < 0 ? 0 : (core > 1 ? 1 : core);
-                      float glow = 1.0f - e / 10.0f;
-                      glow = glow < 0 ? 0 : glow * glow * 0.45f;
-                      const float a = core > glow ? core : glow;
-                      if (a <= 0.0f) {
-                          continue;
-                      }
-                      float deg = atan2f(dx, -dy) * (180.0f / kPi);
-                      if (deg < 0) {
-                          deg += 360.0f;
-                      }
-                      float c[3];
-                      RingColor(deg, c);
-                      const uint16_t o = px[y * 360 + x];
-                      const float orr = (o >> 11) * 8.2f, og = ((o >> 5) & 63) * 4.05f, ob = (o & 31) * 8.2f;
-                      const int rr_ = static_cast<int>(orr + (c[0] - orr) * a);
-                      const int gg_ = static_cast<int>(og + (c[1] - og) * a);
-                      const int bb_ = static_cast<int>(ob + (c[2] - ob) * a);
-                      px[y * 360 + x] = static_cast<uint16_t>(((rr_ >> 3) << 11) | ((gg_ >> 2) << 5) | (bb_ >> 3));
-                  }
-              }
-          }
-
-          void ApplyScene(int sc) {
-              if (g.bg == nullptr || sc < 0 || sc >= kSceneCount || sc == g.scene || g.scene_failed) {
-                  return;
-              }
-              if (g.bgbuf == nullptr) {
-                  g.bgbuf = static_cast<uint16_t*>(heap_caps_malloc(360 * 360 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-                  if (g.bgbuf == nullptr) {
-                      g.scene_failed = true;   // no PSRAM: the plain black screen stays
-                      return;
-                  }
-                  g.bgdsc = lv_image_dsc_t{};
-                  g.bgdsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-                  g.bgdsc.header.cf = LV_COLOR_FORMAT_RGB565;
-                  g.bgdsc.header.w = 360;
-                  g.bgdsc.header.h = 360;
-                  g.bgdsc.header.stride = 720;
-                  g.bgdsc.data_size = 360 * 360 * 2;
-                  g.bgdsc.data = reinterpret_cast<const uint8_t*>(g.bgbuf);
-              }
-              Upscale(idle_scene_data[sc], g.bgbuf);
-              PaintRing(g.bgbuf);
-              g.scene = sc;
-              lv_image_set_src(g.bg, &g.bgdsc);
-              lv_obj_invalidate(g.bg);
-          }
-
-          int PickScene(const idle_ui::State& st) {
-              const int icon = st.wx_ok ? st.icon : idle_ui::kCloud;
-              const bool night = st.time_ok ? (st.hh >= 19 || st.hh < 5) : st.night;
-              if (icon == idle_ui::kDrizzle || icon == idle_ui::kRain || icon == idle_ui::kStorm || icon == idle_ui::kSnow) {
-                  return kRain;
-              }
-              if (icon == idle_ui::kFog) {
-                  return kFog;
-              }
-              if (night) {
-                  return kNight;
-              }
-              if (st.time_ok && (st.hh == 17 || (st.hh == 18 && st.mm < 30))) {
-                  return kEvening;
-              }
-              if (icon == idle_ui::kCloud || icon == idle_ui::kOvercast) {
-                  return kCloud;
-              }
-              return kDay;
-          }
-
           // ---- weather icon, drawn in a 100 x 100 design box scaled to the object ----
           void IconDraw(lv_event_t* e) {
               lv_layer_t* layer = lv_event_get_layer(e);
@@ -5481,7 +5314,8 @@ jobs:
                   D(cx - r * 0.2f, cy - r * 0.2f, r * 0.6f, 0xFFE082);
               };
               auto Moon = [&](float cx, float cy, float r) {
-                  Crescent(layer, X(cx), Y(cy), r * k, 0xFFDF80);
+                  D(cx, cy, r, 0xFFF3C4);
+                  D(cx + r * 0.55f, cy - r * 0.35f, r * 0.85f, g.cut);
                   D(cx + r * 1.5f, cy - r * 1.3f, 1.5f, 0xFFF3C4);   // little star
               };
               auto Cloud = [&](float dx, float dy, uint32_t col, uint32_t shade) {
@@ -5694,8 +5528,8 @@ jobs:
           void HLine(lv_obj_t* parent, int x, int y, int w) {
               lv_obj_t* l = MakePlain(parent, w, 2);
               lv_obj_set_pos(l, x, y);
-              lv_obj_set_style_bg_color(l, lv_color_hex(kRule), 0);
-              lv_obj_set_style_bg_opa(l, LV_OPA_80, 0);
+              lv_obj_set_style_bg_color(l, lv_color_hex(kLine), 0);
+              lv_obj_set_style_bg_opa(l, LV_OPA_70, 0);
               lv_obj_set_style_radius(l, 1, 0);
           }
 
@@ -5722,13 +5556,7 @@ jobs:
               lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_remove_flag(g.screen, LV_OBJ_FLAG_CLICKABLE);
 
-              // background picture: scene + gradient ring (painted into the picture)
-              g.bg = lv_image_create(g.screen);
-              lv_obj_set_pos(g.bg, 0, 0);
-              lv_obj_set_size(g.bg, w, h);
-              lv_obj_remove_flag(g.bg, LV_OBJ_FLAG_CLICKABLE);
-
-              // inner thin ring (static) and the seconds marker on the outer ring
+              // inner thin ring (static) and the seconds ring on the edge
               lv_obj_t* inner = lv_obj_create(g.screen);
               lv_obj_set_size(inner, w - 44, h - 44);
               lv_obj_set_pos(inner, 22, 22);
@@ -5741,17 +5569,20 @@ jobs:
               lv_obj_remove_flag(inner, LV_OBJ_FLAG_SCROLLABLE);
               lv_obj_remove_flag(inner, LV_OBJ_FLAG_CLICKABLE);
 
-              g.dot = lv_obj_create(g.screen);
-              lv_obj_set_size(g.dot, 11, 11);
-              lv_obj_set_style_radius(g.dot, LV_RADIUS_CIRCLE, 0);
-              lv_obj_set_style_bg_color(g.dot, lv_color_hex(0xFFFFFF), 0);
-              lv_obj_set_style_bg_opa(g.dot, LV_OPA_COVER, 0);
-              lv_obj_set_style_border_width(g.dot, 2, 0);
-              lv_obj_set_style_border_color(g.dot, lv_color_hex(0x19EEFF), 0);
-              lv_obj_set_style_pad_all(g.dot, 0, 0);
-              lv_obj_remove_flag(g.dot, LV_OBJ_FLAG_SCROLLABLE);
-              lv_obj_remove_flag(g.dot, LV_OBJ_FLAG_CLICKABLE);
-              lv_obj_set_pos(g.dot, 180 - 5, 180 - 171 - 5);
+              g.ring = lv_arc_create(g.screen);
+              lv_obj_set_size(g.ring, w - 16, h - 16);
+              lv_obj_set_pos(g.ring, 8, 8);
+              lv_arc_set_rotation(g.ring, 270);
+              lv_arc_set_bg_angles(g.ring, 0, 360);
+              lv_arc_set_range(g.ring, 0, 60);
+              lv_arc_set_value(g.ring, 0);
+              lv_obj_remove_style(g.ring, nullptr, LV_PART_KNOB);
+              lv_obj_remove_flag(g.ring, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_set_style_arc_width(g.ring, 7, LV_PART_MAIN);
+              lv_obj_set_style_arc_color(g.ring, lv_color_hex(0x0D3B78), LV_PART_MAIN);
+              lv_obj_set_style_arc_width(g.ring, 7, LV_PART_INDICATOR);
+              lv_obj_set_style_arc_color(g.ring, lv_color_hex(kCyan), LV_PART_INDICATOR);
+              lv_obj_set_style_arc_rounded(g.ring, true, LV_PART_INDICATOR);
 
               // top: weather icon, temperature and humidity; the province sits under the icon at the left edge
               g.icon = MakePlain(g.screen, kIconBox, kIconBox);
@@ -5787,38 +5618,38 @@ jobs:
 
               // date | lunar date
               lv_obj_t* drow = MakeRow(g.screen, (w - 290) / 2, 210, 290, 26, 20, LV_FLEX_ALIGN_CENTER);
-              g.date = MakeLabel(drow, &music_font_cur, kCyan);
+              g.date = MakeLabel(drow, &music_font_cur, kCyan);   // solar date in the same cyan as the seconds ring
               lv_obj_t* sep = MakePlain(drow, 2, 20);
-              lv_obj_set_style_bg_color(sep, lv_color_hex(kRule), 0);
+              lv_obj_set_style_bg_color(sep, lv_color_hex(kCyan), 0);
               lv_obj_set_style_bg_opa(sep, LV_OPA_70, 0);
               g.lunar = MakeLabel(drow, &music_font_cur, kYellowDark);
 
               HLine(g.screen, 54, 238, 252);
 
-              HLine(g.screen, 76, 269, 208);
+              HLine(g.screen, 76, 272, 208);
 
               // battery | Wi-Fi
-              lv_obj_t* brow = MakeRow(g.screen, 66, 240, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
+              lv_obj_t* brow = MakeRow(g.screen, 66, 241, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
               g.batt_icon = MakePlain(brow, 18, 26);
               lv_obj_add_event_cb(g.batt_icon, BattDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.batt_txt = MakeLabel(brow, &music_font_cur, 0xFFFFFF);
-              VLine(g.screen, 179, 243, 22, kRule);
-              lv_obj_t* wrow = MakeRow(g.screen, 186, 240, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
+              VLine(g.screen, 179, 244, 22, kLine);
+              lv_obj_t* wrow = MakeRow(g.screen, 186, 241, 108, 28, 10, LV_FLEX_ALIGN_CENTER);
               g.wifi_icon = MakePlain(wrow, 26, 22);
               lv_obj_add_event_cb(g.wifi_icon, WifiDraw, LV_EVENT_DRAW_MAIN, nullptr);
               g.wifi_txt = MakeLabel(wrow, &music_font_cur, 0xFFFFFF);
 
               // bottom: calendar, days to the next holiday and its name
-              g.bottom = MakeRow(g.screen, (w - 166) / 2 - 4, 271, 166, 44, 4, LV_FLEX_ALIGN_CENTER);   // up 3 / left 4: "lịch" had touched the inner ring
+              g.bottom = MakeRow(g.screen, (w - 166) / 2 - 8, 273, 166, 44, 4, LV_FLEX_ALIGN_CENTER);   // 8 px left, 1 px up: "lịch" had touched the inner ring
               g.cal = MakePlain(g.bottom, 22, 24);
               lv_obj_add_event_cb(g.cal, CalDraw, LV_EVENT_DRAW_MAIN, nullptr);
-              lv_obj_t* col = MakePlain(g.bottom, 140, 44);
+              lv_obj_t* col = MakePlain(g.bottom, 128, 44);
               lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
               lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
               lv_obj_set_style_pad_row(col, 0, 0);
               g.count = MakeLabel(col, &music_font_cur, kYellow);
               g.event = MakeLabel(col, &music_font_cur, 0xFFFFFF);
-              lv_obj_set_width(g.event, 140);
+              lv_obj_set_width(g.event, 128);   // long names scroll inside this width, clear of the ring
               lv_obj_set_style_text_letter_space(g.event, -1, 0);
               lv_label_set_long_mode(g.event, LV_LABEL_LONG_SCROLL_CIRCULAR);
           }
@@ -5847,7 +5678,6 @@ jobs:
                   return;
               }
               char b[48];
-              ApplyScene(PickScene(st));
 
               // time and dates
               if (st.time_ok) {
@@ -5877,8 +5707,7 @@ jobs:
                   const int v = st.ss + 1;   // 1..60: the ring is full at the end of the minute
                   if (v != g.last_ring) {
                       g.last_ring = v;
-                      const float an = st.ss * 6.0f * kPi / 180.0f;   // 12 o'clock, clockwise, one step per second
-                      lv_obj_set_pos(g.dot, I(180.0f + 171.0f * sinf(an) - 5.5f), I(180.0f - 171.0f * cosf(an) - 5.5f));
+                      lv_arc_set_value(g.ring, v);
                   }
               } else {
                   SetText(g.hm, g.t_hm, "--:--");
@@ -5886,6 +5715,7 @@ jobs:
                   SetText(g.date, g.t_date, "");
                   SetText(g.wday, g.t_wday, "");
                   SetText(g.lunar, g.t_lunar, "");
+                  lv_arc_set_value(g.ring, 0);
                   g.last_ring = -1;
               }
 
@@ -7224,6 +7054,7 @@ jobs:
           #include <freertos/task.h>
 
           #include "application.h"
+          #include "assets/lang_config.h"
           #include "audio/music_media.h"
           #include "audio/nav_config.h"
           #include "audio/server_addr.h"
@@ -7249,6 +7080,8 @@ jobs:
           extern volatile int g_ev_batt_ma;     // instantaneous current, mA (negative = discharging)
           extern volatile int g_ev_batt_rc;     // gauge RemainingCapacity register (raw)
           extern volatile int g_ev_batt_fcc;    // gauge FullChargeCapacity register (raw)
+          extern volatile int g_ev_batt_ocv;    // voltage corrected for the current (mV), the value the shown percent comes from
+          extern volatile int g_ev_batt_full;   // 1 = the pack is full (voltage high, charge current low for two minutes)
 
           namespace idle_hub {
           namespace {
@@ -7270,6 +7103,8 @@ jobs:
               bool night = false;
               char desc[32] = {};
               char city[48] = {};
+              char ev[40] = {};            // own countdown set by a voice command ("" = none)
+              int evd = 0, evm = 0, evy = 0;   // its date (year 0 = every year)
           };
           Weather g_wx;                 // guarded by g_mu
           uint32_t g_wx_seq = 0;        // changes with every answer (guarded by g_mu)
@@ -7339,6 +7174,16 @@ jobs:
                   CopyStr(root, "d", w.desc, sizeof(w.desc));
               }
               CopyStr(root, "city", w.city, sizeof(w.city));
+              CopyStr(root, "ev", w.ev, sizeof(w.ev));
+              {
+                  auto num2 = [&](const char* k) {
+                      cJSON* it = cJSON_GetObjectItem(root, k);
+                      return cJSON_IsNumber(it) ? static_cast<int>(it->valuedouble) : 0;
+                  };
+                  w.evd = num2("evd");
+                  w.evm = num2("evm");
+                  w.evy = num2("evy");
+              }
               {
                   std::lock_guard<std::mutex> g(g_mu);
                   if (cJSON_IsNumber(ms)) {
@@ -7364,13 +7209,14 @@ jobs:
               // once a minute the battery (shown %, gauge %, raw voltage/current) and the memory state ride along so the phone can log them
               std::string query;
               {
-                  char b[260];
+                  char b[300];
                   int n = 0;
                   int level = 0;
                   bool charging = false, discharging = false;
                   if (Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
-                      n += snprintf(b + n, sizeof(b) - n, "?bl=%d&bc=%d&bd=%d&bg=%d&mv=%d&ma=%d&rc=%d&fc=%d", level, charging ? 1 : 0,
-                                    discharging ? 1 : 0, g_ev_batt_chip, g_ev_batt_mv, g_ev_batt_ma, g_ev_batt_rc, g_ev_batt_fcc);
+                      n += snprintf(b + n, sizeof(b) - n, "?bl=%d&bc=%d&bd=%d&bg=%d&mv=%d&ma=%d&rc=%d&fc=%d&ov=%d", level, charging ? 1 : 0,
+                                    discharging ? 1 : 0, g_ev_batt_chip, g_ev_batt_mv, g_ev_batt_ma, g_ev_batt_rc, g_ev_batt_fcc,
+                                    g_ev_batt_ocv);
                   } else {
                       n += snprintf(b + n, sizeof(b) - n, "?x=1");
                   }
@@ -7402,6 +7248,48 @@ jobs:
               return ok;
           }
 
+          #if configUSE_TRACE_FACILITY
+          // free stack of every task (bytes, the smallest it ever had), as "name:free,name:free,..."
+          std::string TaskStacks() {
+              const UBaseType_t cap = uxTaskGetNumberOfTasks() + 4;
+              auto* arr = static_cast<TaskStatus_t*>(heap_caps_malloc(cap * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+              if (arr == nullptr) {
+                  return "";
+              }
+              const UBaseType_t got = uxTaskGetSystemState(arr, cap, nullptr);
+              std::string s;
+              for (UBaseType_t i = 0; i < got && s.size() < 1200; ++i) {
+                  char name[20];
+                  snprintf(name, sizeof(name), "%s", arr[i].pcTaskName);
+                  for (char* c = name; *c != 0; ++c) {
+                      const bool okc = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-';
+                      if (!okc) {
+                          *c = '_';
+                      }
+                  }
+                  char e[40];
+                  snprintf(e, sizeof(e), "%s%s:%u", s.empty() ? "" : ",", name, static_cast<unsigned>(arr[i].usStackHighWaterMark));
+                  s += e;
+              }
+              heap_caps_free(arr);
+              return s;
+          }
+
+          void SendTaskLog() {
+              const std::string all = TaskStacks();
+              for (size_t pos = 0, idx = 0; pos < all.size() && idx < 6; pos += 220, ++idx) {
+                  const std::string url = Base() + "/api/tasklog?i=" + std::to_string(idx) + "&tk=" + all.substr(pos, 220);
+                  auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                  http->SetTimeout(3000);
+                  if (!http->Open("GET", url)) {
+                      return;
+                  }
+                  http->GetStatusCode();
+                  http->Close();
+              }
+          }
+          #endif
+
           bool NetworkUsable(DeviceState s) {
               return s == kDeviceStateIdle || s == kDeviceStateConnecting || s == kDeviceStateListening ||
                      s == kDeviceStateSpeaking || s == kDeviceStateNotifying;
@@ -7416,6 +7304,12 @@ jobs:
                       if (Fetch()) {
                           first = false;
                           wait_ms = 60000;
+          #if configUSE_TRACE_FACILITY
+                          static int s_round = 0;
+                          if ((s_round++ % 5) == 0) {   // every 5 minutes: which tasks keep how much stack
+                              SendTaskLog();
+                          }
+          #endif
                       }
                   }
                   (void)first;
@@ -7534,6 +7428,30 @@ jobs:
                   st.lunar_leap = g_day.leap;
                   st.count_days = g_day.count_days;
                   strncpy(st.event, g_day.event, sizeof(st.event) - 1);
+                  {   // an own countdown (voice command) replaces the holiday while its date has not passed
+                      char evn[40];
+                      int ed = 0, em = 0, ey = 0;
+                      {
+                          std::lock_guard<std::mutex> g(g_mu);
+                          memcpy(evn, g_wx.ev, sizeof(evn));
+                          ed = g_wx.evd;
+                          em = g_wx.evm;
+                          ey = g_wx.evy;
+                      }
+                      evn[sizeof(evn) - 1] = 0;
+                      if (evn[0] != 0 && ed >= 1 && ed <= 31 && em >= 1 && em <= 12) {
+                          const int today_jd = lunar::JdFromDate(st.day, st.month, st.year);
+                          int jd = lunar::JdFromDate(ed, em, ey > 0 ? ey : st.year);
+                          if (jd < today_jd && ey == 0) {
+                              jd = lunar::JdFromDate(ed, em, st.year + 1);   // yearly: the next one
+                          }
+                          if (jd >= today_jd) {
+                              st.count_days = jd - today_jd;
+                              memset(st.event, 0, sizeof(st.event));
+                              memcpy(st.event, evn, sizeof(st.event) - 1);
+                          }
+                      }
+                  }
               }
               // battery and Wi-Fi
               {
@@ -7820,6 +7738,19 @@ jobs:
                   }
                   auto& sess = music_media::Sess();
                   const bool music = sess.active || sess.resume_pending;
+
+                  // the pack is full: say so once (screen and a short sound); it re-arms when the charger is unplugged
+                  {
+                      static bool s_full_told = false;
+                      if (g_ev_batt_full == 1) {
+                          if (!s_full_told && dev == kDeviceStateIdle && !music) {
+                              s_full_told = true;
+                              app.Alert("Pin", "Pin đã đầy, bạn có thể rút sạc", "happy", Lang::Sounds::OGG_SUCCESS);
+                          }
+                      } else {
+                          s_full_told = false;
+                      }
+                  }
 
                   // chat rule: 7 s without a conversation and the chat is closed, whatever noise or voices are around
                   if (dev == kDeviceStateListening) {
@@ -8570,7 +8501,6 @@ jobs:
               '"nav_hub.cc"',
               '"nav_hub.cc"\n'
               '                    "display/idle_ui.cc"\n'
-              '                    "display/idle_scenes.cc"\n'
               '                    "display/panel_ui.cc"\n'
               '                    "idle_hub.cc"\n'
               '                    "display/lvgl_display/music_font_clock.c"\n'
@@ -8814,7 +8744,7 @@ jobs:
           # allow task stacks in external RAM (the chess search task uses one, internal RAM is scarce)
           edit(main / "boards" / "espressif" / "esp-vocat" / "config.json", [(
               '"CONFIG_FLASH_EXPRESSION_ASSETS=y"',
-              '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y"')])
+              '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y",\n                 "CONFIG_FREERTOS_USE_TRACE_FACILITY=y"')])
           # ---- battery: the percent comes from a TI fuel gauge (BQ27220, address 0x55) that reports far too low at the low end.
           #      Log its raw voltage/current and, while discharging, show a percent computed from the cell voltage instead.
           edit(main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc", [
@@ -8825,13 +8755,14 @@ jobs:
           volatile int g_ev_batt_ma = 0;
           volatile int g_ev_batt_rc = -1;
           volatile int g_ev_batt_fcc = -1;
+          volatile int g_ev_batt_ocv = -1;   // cell voltage with the load/charge drop taken out (mV)
+          volatile int g_ev_batt_full = 0;   // 1 = full
 
-          // resting-voltage curve of a 1S Li-ion cell (mV -> %), a generic table, not measured on this cell
+          // resting-voltage curve of this cell (mV -> %), measured from the 2026-12-25 charge log (rough: gauge rc as coulomb counter, ~650 mAh)
           static int VoltToPercent(int mv) {
-              static const int kT[][2] = {{4200, 100}, {4150, 95}, {4110, 90}, {4080, 85}, {4020, 80}, {3980, 75}, {3950, 70},
-                                          {3910, 65},  {3870, 60}, {3850, 55}, {3840, 50}, {3820, 45}, {3800, 40}, {3790, 35},
-                                          {3770, 30},  {3750, 25}, {3730, 20}, {3710, 15}, {3690, 10}, {3610, 5},  {3500, 2},
-                                          {3300, 0}};
+              static const int kT[][2] = {{4170, 100}, {4150, 97}, {4100, 88}, {4050, 83}, {4000, 76}, {3950, 69}, {3900, 61},
+                                                {3850, 54},  {3800, 48}, {3750, 43}, {3700, 36}, {3650, 24}, {3600, 12}, {3550, 4},
+                                                {3500, 2},   {3300, 0}};
               const int n = sizeof(kT) / sizeof(kT[0]);
               if (mv >= kT[0][0]) return 100;
               if (mv <= kT[n - 1][0]) return 0;
@@ -8873,15 +8804,68 @@ jobs:
                       for (int i = 0; i < cnt; ++i) sum += mv_hist_[i];
                       const int avg_mv = sum / cnt;
                       g_ev_batt_mv = avg_mv;
-                      if (!charge_now) {
-                          shown = VoltToPercent(avg_mv);   // discharging: the gauge's own percent is not trusted
+                      // The voltage sags under load and rises while charging (about 0.7 ohm in series, estimated from the 2026-12-25 logs).
+                      // Take that out, then read the percent off the resting-voltage curve, the same way in both directions.
+                      const int cur_ma = static_cast<int16_t>(average);   // + charging, - discharging
+                      const int ocv = avg_mv - cur_ma * 70 / 100;
+                      g_ev_batt_ocv = ocv;
+                      int target = VoltToPercent(ocv);
+                      tg_hist_[tg_pos_ % 9] = target;   // median of the last 9 readings: one bad sample cannot move the shown percent
+                      ++tg_pos_;
+                      {
+                          const int m = tg_pos_ < 9 ? tg_pos_ : 9;
+                          int tmp[9];
+                          for (int i = 0; i < m; ++i) tmp[i] = tg_hist_[i];
+                          for (int i = 1; i < m; ++i) {
+                              const int v = tmp[i];
+                              int j = i - 1;
+                              while (j >= 0 && tmp[j] > v) {
+                                  tmp[j + 1] = tmp[j];
+                                  --j;
+                              }
+                              tmp[j + 1] = v;
+                          }
+                          target = tmp[m / 2];
                       }
+                      const int64_t now_ms = esp_timer_get_time() / 1000;
+                      // full: voltage high and the charge current down in the taper for two minutes
+                      if (charge_now && cur_ma >= 0 && cur_ma < 50 && avg_mv >= 4140) {
+                          if (full_since_ms_ == 0) full_since_ms_ = now_ms;
+                          if (now_ms - full_since_ms_ >= 120000) full_ = true;
+                      } else {
+                          full_since_ms_ = 0;
+                      }
+                      if (!charge_now || cur_ma < -20) full_ = false;
+                      g_ev_batt_full = full_ ? 1 : 0;
+                      if (full_) target = 100;
+                      if (disp_ < 0 || full_) {
+                          disp_ = target;   // first reading, or full
+                          gap_since_ms_ = 0;
+                      } else {
+                          const int gap = target - disp_;
+                          if (gap >= 8 || gap <= -8) {
+                              if (gap_since_ms_ == 0) gap_since_ms_ = now_ms;
+                          } else {
+                              gap_since_ms_ = 0;
+                          }
+                          const bool any_way = gap_since_ms_ != 0 && now_ms - gap_since_ms_ >= 60000;   // a lasting difference may be corrected either way
+                          if (now_ms - step_ms_ >= 3000) {   // one percent at a time, normally only the way the charger / the load pushes
+                              if ((charge_now || any_way) && target > disp_) {
+                                  ++disp_;
+                                  step_ms_ = now_ms;
+                              } else if ((!charge_now || any_way) && target < disp_) {
+                                  --disp_;
+                                  step_ms_ = now_ms;
+                              }
+                          }
+                      }
+                      shown = disp_;
                   }
                   std::lock_guard<std::mutex> lock(sample_mutex_);
                   level_ = shown;
           """),
               ("    int64_t next_error_log_ms_ = 0;\n};\n\nclass Cst816s",
-               "    int64_t next_error_log_ms_ = 0;\n    int mv_hist_[8] = {0};\n    int mv_pos_ = 0;\n    int upd_count_ = 0;\n    int cap_fail_ = 0;\n};\n\nclass Cst816s"),
+               "    int64_t next_error_log_ms_ = 0;\n    int mv_hist_[8] = {0};\n    int mv_pos_ = 0;\n    int upd_count_ = 0;\n    int cap_fail_ = 0;\n    int disp_ = -1;\n    int tg_hist_[9] = {0};\n    int tg_pos_ = 0;\n    int64_t gap_since_ms_ = 0;\n    int64_t step_ms_ = 0;\n    int64_t full_since_ms_ = 0;\n    bool full_ = false;\n};\n\nclass Cst816s"),
           ])
           print("battery patched OK")
 
@@ -8918,208 +8902,6 @@ jobs:
           PYEOF
 
 
-      - name: Generate idle-screen scene pictures (night, day, rain, evening, fog, cloud) as a C file in flash
-        shell: bash
-        working-directory: src
-        run: |
-          (python3 -c "import PIL, numpy" 2>/dev/null) || apt-get install -y -qq python3-pil python3-numpy || true
-          (python3 -c "import PIL, numpy" 2>/dev/null) || python3 -m pip install -q --break-system-packages pillow numpy
-          cat > /tmp/scenes_gen.py <<'SCEOF'
-
-          import math, random, sys, struct
-          import numpy as np
-          from PIL import Image, ImageDraw, ImageFont, ImageFilter
-          SCENE = sys.argv[1] if len(sys.argv) > 1 else 'night'
-          S = 2
-          W = 360 * S
-          FB = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
-          def font(px): return ImageFont.truetype(FB, int(round(px * S)))
-          def hexc(h): return ((h >> 16) & 255, (h >> 8) & 255, h & 255)
-          rnd = random.Random(7)
-          nrng = np.random.default_rng(3)
-          HOR = 318
-          yy, xx = np.mgrid[0:W, 0:W].astype(np.float32)
-          t = yy / W
-
-          SKY = {
-           'night':   [(0.00,(0,6,36)),(0.25,(2,18,78)),(0.55,(3,40,135)),(0.88,(0,52,168)),(1.0,(0,40,130))],
-           'day':     [(0.00,(20,110,235)),(0.30,(60,160,250)),(0.65,(150,210,255)),(0.88,(200,235,255)),(1.0,(120,190,250))],
-           'rain':    [(0.00,(38,48,70)),(0.35,(62,76,100)),(0.70,(92,106,128)),(0.88,(110,124,144)),(1.0,(70,84,106))],
-           'fog':     [(0.00,(150,165,178)),(0.40,(176,189,199)),(0.75,(204,213,220)),(0.90,(220,227,232)),(1.0,(170,184,196))],
-           'cloud':   [(0.00,(70,100,150)),(0.35,(110,140,185)),(0.70,(160,184,212)),(0.88,(190,208,228)),(1.0,(110,140,180))],
-           'evening': [(0.00,(28,30,96)),(0.25,(86,52,128)),(0.55,(214,96,110)),(0.80,(255,160,70)),(0.89,(255,205,110)),(1.0,(150,70,90))],
-          }[SCENE]
-          bg = np.zeros((W, W, 3), np.float32)
-          for c in range(3):
-              bg[..., c] = np.interp(t, [s[0] for s in SKY], [s[1][c] for s in SKY])
-          r = np.hypot(xx - W/2, yy - W/2) / (W/2)
-          bg *= (1.0 - 0.28 * np.clip((r - 0.55) / 0.45, 0, 1) ** 1.5)[..., None]
-          img = Image.fromarray(np.clip(bg, 0, 255).astype(np.uint8), 'RGB').convert('RGBA')
-
-          def layer_blur(fn, blur):
-              L = Image.new('RGBA', (W, W), (0, 0, 0, 0)); fn(ImageDraw.Draw(L))
-              return L.filter(ImageFilter.GaussianBlur(blur * S)) if blur > 0 else L
-          def ell(d, cx, cy, rx, ry, col): d.ellipse([(cx-rx)*S, (cy-ry)*S, (cx+rx)*S, (cy+ry)*S], fill=col)
-
-          # ---- sky details
-          if SCENE == 'night':
-              def stars(d):
-                  for _ in range(150):
-                      y = rnd.random() ** 1.6 * 0.62 * 360; x = rnd.random() * 360
-                      rr = rnd.choice([0.5, 0.5, 0.7, 0.9]); a = rnd.randint(110, 255)
-                      ell(d, x, y, rr, rr, (200, 225, 255, a))
-              img.alpha_composite(layer_blur(stars, 0))
-              # soft moon halo behind the crescent
-              img.alpha_composite(layer_blur(lambda d: ell(d, 120, 85, 46, 46, (255, 230, 150, 70)), 14))
-          if SCENE == 'evening':
-              def stars(d):
-                  for _ in range(35):
-                      ell(d, rnd.random()*360, rnd.random()**2*90, 0.6, 0.6, (255, 240, 230, rnd.randint(90, 200)))
-              img.alpha_composite(layer_blur(stars, 0))
-              # setting sun on the horizon with a wide glow
-              img.alpha_composite(layer_blur(lambda d: ell(d, 180, HOR, 120, 70, (255, 170, 60, 150)), 18))
-              img.alpha_composite(layer_blur(lambda d: ell(d, 180, HOR, 30, 30, (255, 235, 170, 255)), 1.0))
-          if SCENE == 'day':
-              img.alpha_composite(layer_blur(lambda d: ell(d, 120, 85, 70, 70, (255, 255, 255, 120)), 20))
-
-          # ---- clouds
-          def clouds(cols, rim, blur=3.0, extra=False):
-              def f(d):
-                  for cx, cy, rx, ry, k in [(40,268,70,22,0),(82,280,60,20,1),(118,296,70,18,2),(30,300,60,26,0),
-                                            (320,266,66,22,0),(280,280,58,20,1),(246,298,70,18,2),(332,300,60,26,0)]:
-                      ell(d, cx, cy, rx, ry, cols[k] + (255,))
-              img.alpha_composite(layer_blur(f, blur))
-              def rm(d):
-                  for cx, cy, rx, ry in [(40,268,70,22),(82,280,60,20),(320,266,66,22),(280,280,58,20)]:
-                      d.arc([(cx-rx)*S, (cy-ry)*S, (cx+rx)*S, (cy+ry)*S], 200, 340, fill=rim, width=int(2*S))
-              img.alpha_composite(layer_blur(rm, 1.2))
-          if SCENE == 'night':   clouds([(0,30,118),(0,34,128),(0,40,140)], (60,130,255,150))
-          if SCENE == 'day':
-              clouds([(235,246,255),(245,251,255),(255,255,255)], (255,255,255,200), 4.0)
-              # a few high clouds
-              img.alpha_composite(layer_blur(lambda d: [ell(d, x, y, rx, ry, (255,255,255,200)) for x,y,rx,ry in [(250,90,30,7),(270,95,24,6),(70,140,26,6),(95,144,20,5)]], 2.5))
-          if SCENE == 'evening': clouds([(120,50,110),(150,62,112),(185,80,108)], (255,170,110,170), 3.5)
-          if SCENE == 'rain':
-              img.alpha_composite(layer_blur(lambda d: [ell(d, x, y, rx, ry, (40,50,70,235)) for x,y,rx,ry in
-                  [(60,70,90,34),(160,48,90,34),(270,64,92,34),(335,100,60,30),(20,110,60,30),(120,110,80,28),(230,118,80,28),(180,20,120,30)]], 7))
-              img.alpha_composite(layer_blur(lambda d: [ell(d, x, y, rx, ry, (70,82,104,200)) for x,y,rx,ry in
-                  [(40,250,70,22),(320,252,66,22),(100,280,60,18),(260,282,60,18)]], 5))
-
-          if SCENE == 'cloud':
-              img.alpha_composite(layer_blur(lambda d: ell(d, 250, 80, 60, 40, (255,250,225,120)), 14))   # sun glow behind the cloud
-              big = [(70,80,70,30),(150,60,80,30),(250,80,80,32),(330,110,60,28),(30,130,60,26),(130,120,70,26),(230,130,70,26),(300,170,60,22),(60,190,60,22),(180,28,110,26)]
-              img.alpha_composite(layer_blur(lambda d: [ell(d, x, y+5, rx, ry, (110,128,160,210)) for x,y,rx,ry in big], 6))
-              img.alpha_composite(layer_blur(lambda d: [ell(d, x, y-3, rx*0.9, ry*0.8, (238,244,252,235)) for x,y,rx,ry in big], 5))
-              clouds([(226,236,248),(238,245,252),(250,252,255)], (255,255,255,200), 4.0)
-          if SCENE == 'fog':
-              for k,(y,a) in enumerate([(60,110),(120,130),(190,150),(250,150),(300,170)]):
-                  img.alpha_composite(layer_blur(lambda d,y=y,a=a: [ell(d, x, y+rnd.uniform(-8,8), rnd.uniform(60,110), rnd.uniform(14,24), (236,242,246,a)) for x in range(-20,400,70)], 9))
-              img.alpha_composite(layer_blur(lambda d: ell(d, 250, 75, 40, 40, (255,255,245,110)), 10))      # pale sun disc through the haze
-              # faint tree/building silhouettes in the mist
-              img.alpha_composite(layer_blur(lambda d: [d.polygon([((x-9)*S, HOR*S), (x*S, (HOR-h)*S), ((x+9)*S, HOR*S)], fill=(120,138,150,140)) for x,h in [(40,40),(62,56),(84,36),(280,44),(302,60),(324,38)]], 3))
-
-          # ---- sea
-          SEA = {'fog': ((184,198,208),(130,146,160)), 'cloud': ((90,130,180),(50,80,125)), 'night': ((0,60,210),(0,32,100)), 'day': ((40,150,235),(10,90,190)),
-                 'rain': ((86,104,128),(44,58,80)), 'evening': ((200,90,90),(60,40,100))}[SCENE]
-          sea = np.zeros((W, W, 4), np.uint8)
-          for y in range(HOR*S, W):
-              k = (y - HOR*S) / (42*S)
-              sea[y, :, :3] = [int(SEA[0][c]*(1-k) + SEA[1][c]*k) for c in range(3)]
-              sea[y, :, 3] = 255
-          img.alpha_composite(Image.fromarray(sea, 'RGBA'))
-          hz = {'fog': (230,236,240,200), 'cloud': (220,232,246,220), 'night': (110,180,255,230), 'day': (255,255,255,230), 'rain': (170,185,205,200), 'evening': (255,210,140,240)}[SCENE]
-          img.alpha_composite(layer_blur(lambda d: d.line([(0, HOR*S), (W, HOR*S)], fill=hz, width=int(1.4*S)), 0.7))
-
-          # ---- light reflection on the water: broken shimmering glints that widen toward the viewer
-          def reflection(col, cx, strength=1.0, spread=1.0):
-              GL = Image.new('RGBA', (W, W), (0,0,0,0)); gd = ImageDraw.Draw(GL)
-              rows = 41
-              for i in range(rows):
-                  k = i / (rows - 1)                       # 0 at horizon, 1 at bottom
-                  y = HOR + 1.2 + k * 40
-                  half = (4 + 30 * k ** 0.9) * spread       # reflection column widens with distance from the horizon
-                  n = 2 + int(7 * k)                         # more, shorter glints towards the viewer
-                  for _ in range(n):
-                      u = (nrng.normal(0, 0.42))             # centre-heavy distribution
-                      x = cx + u * half
-                      ln = (3 + 14 * (1 - k * 0.5)) * nrng.uniform(0.35, 1.0)
-                      fall = max(0.0, 1 - abs(u) * 0.75)
-                      a = int(255 * strength * fall * (1 - 0.55 * k) * nrng.uniform(0.55, 1.0))
-                      if a < 8: continue
-                      h = 0.8 + 0.9 * k
-                      gd.rectangle([(x-ln/2)*S, y*S, (x+ln/2)*S, (y+h)*S], fill=col + (a,))
-              # soft column glow under the glints
-              CG = Image.new('RGBA', (W, W), (0,0,0,0)); cd = ImageDraw.Draw(CG)
-              cd.polygon([((cx-6*spread)*S, HOR*S), ((cx+6*spread)*S, HOR*S), ((cx+40*spread)*S, W), ((cx-40*spread)*S, W)], fill=col + (int(70*strength),))
-              img.alpha_composite(CG.filter(ImageFilter.GaussianBlur(7*S)))
-              img.alpha_composite(GL.filter(ImageFilter.GaussianBlur(2.2*S)))   # bloom
-              img.alpha_composite(GL)
-          if SCENE == 'night':   reflection((255,238,170), 128, 1.0, 0.95)
-          if SCENE == 'day':     reflection((255,255,245), 130, 0.85, 1.1)
-          if SCENE == 'evening': reflection((255,214,120), 180, 1.0, 1.15)
-          if SCENE == 'cloud': reflection((245,248,255), 250, 0.45, 1.0)
-          if SCENE == 'rain':
-              # no reflection: rain rings on the water instead
-              def rings(d):
-                  for _ in range(26):
-                      x = rnd.uniform(40, 320); y = rnd.uniform(322, 356); rx = rnd.uniform(3, 10)
-                      d.ellipse([(x-rx)*S, (y-rx*0.3)*S, (x+rx)*S, (y+rx*0.3)*S], outline=(190,205,225,150), width=int(0.8*S))
-              img.alpha_composite(layer_blur(rings, 0.3))
-          # gentle ripples
-          dd = ImageDraw.Draw(img)
-          for _ in range(50):
-              y = rnd.uniform(322, 357); x = rnd.uniform(60, 300)
-              c = {'fog': (230,236,240,80), 'cloud': (230,240,255,70), 'night': (60,130,235,100), 'day': (255,255,255,90), 'rain': (150,165,190,70), 'evening': (255,190,130,80)}[SCENE]
-              dd.line([(x*S, y*S), ((x+rnd.uniform(6, 22))*S, y*S)], fill=c, width=int(0.8*S))
-
-          # rain streaks over everything in the sky
-          if SCENE == 'rain':
-              def streaks(d):
-                  for _ in range(170):
-                      x = rnd.uniform(0, 380); y = rnd.uniform(0, 330); ln = rnd.uniform(9, 17)
-                      d.line([(x*S, y*S), ((x-ln*0.28)*S, (y+ln)*S)], fill=(200, 220, 245, rnd.randint(70, 170)), width=int(1.0*S))
-              img.alpha_composite(layer_blur(streaks, 0.2))
-
-          # darken behind the text block on bright scenes so white text stays readable
-          if SCENE in ('day', 'evening', 'fog', 'cloud'):
-              def shade(d): ell(d, 180, 190, 150, 120, (0, 20, 70, {'day':105,'evening':90,'fog':120,'cloud':100}[SCENE]))
-              img.alpha_composite(layer_blur(shade, 26))
-
-
-          # ---- final: 180x180 RGB565 little-endian, written next to the argument path
-          out = img.convert('RGB').resize((180, 180), Image.LANCZOS)
-          a = np.asarray(out).astype(np.uint16)
-          v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
-          open(sys.argv[2], 'wb').write(v.astype('<u2').tobytes())
-
-          SCEOF
-          cat > /tmp/scenes_pack.py <<'SCEOF'
-          import sys, pathlib
-          names = ["night", "day", "rain", "evening", "fog", "cloud"]
-          parts = []
-          for n in names:
-              b = pathlib.Path("/tmp/idle_scene_%s.bin" % n).read_bytes()
-              assert len(b) == 180 * 180 * 2, (n, len(b))
-              parts.append(b)
-          out = ['// generated at build time: 6 idle-screen scenes, 180x180 RGB565 little-endian (night, day, rain, evening, fog, cloud)\n',
-                 '#include <cstdint>\nextern "C" {\nextern const uint8_t idle_scene_data[6][64800];\n',
-                 'const uint8_t idle_scene_data[6][64800] __attribute__((aligned(4))) = {\n']
-          for b in parts:
-              out.append('{')
-              out.append(','.join(str(x) for x in b))
-              out.append('},\n')
-          out.append('};\n}\n')
-          pathlib.Path(sys.argv[1]).write_text(''.join(out))
-          print("scenes packed", len(parts))
-
-          SCEOF
-          for s in night day rain evening fog cloud; do
-            python3 /tmp/scenes_gen.py $s /tmp/idle_scene_$s.bin
-          done
-          python3 /tmp/scenes_pack.py main/display/idle_scenes.cc
-          test -s main/display/idle_scenes.cc
-          ls -l main/display/idle_scenes.cc
-
       - name: Build
         shell: bash
         working-directory: src
@@ -9131,5 +8913,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v51-firmware
+          name: echoear-v52-firmware
           path: src/build/merged-binary.bin
