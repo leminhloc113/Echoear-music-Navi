@@ -1,4 +1,4 @@
-name: Build EchoEar v54 + Hub 14 ("Da, em nghe" on wake, cover after song start with diagnostics, nav poll paused during music)
+name: Build EchoEar v55 + Hub 14 (Lily opens music playlists, cover fetched before the song starts)
 
 on:
   workflow_dispatch:
@@ -9094,6 +9094,78 @@ jobs:
           ])
           print("v54 patches OK")
 
+          # ===================================================================================
+          # v55: Lily may open whole playlists (tool description), cover fetched BEFORE the song starts
+          # ===================================================================================
+          edit(main / "mcp_server.cc", [
+              # fetch helper gets a per-call timeout
+              ('bool MusicFetchBinary(const std::string& url, uint8_t* dst, size_t want, size_t* got_out = nullptr, int* status_out = nullptr) {\n    auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);\n    http->SetTimeout(8000);   // was 30 s: a stalled transfer is dropped and retried sooner\n',
+               'bool MusicFetchBinary(const std::string& url, uint8_t* dst, size_t want, size_t* got_out = nullptr, int* status_out = nullptr,\n                      int timeout_ms = 8000) {\n    auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);\n    http->SetTimeout(timeout_ms);   // was 30 s: a stalled transfer is dropped and retried sooner\n'),
+              # tool description: Lily knows she can open lists
+              ('            "Play a song or music from the internet on the speaker. Use it when the user asks to "\n'
+               '            "play, open or listen to a song, a singer or music. Pass the song name and singer "\n'
+               '            "as the user said it. After calling, reply with one very short sentence only.",\n',
+               '            "Play a song, the music of a singer, or a whole music playlist from the internet on the speaker. "\n'
+               '            "Use it when the user asks to play, open or listen to a song, a singer, a kind or topic of music, "\n'
+               '            "or a list / playlist / album / collection of songs. This tool CAN play a whole list: it keeps "\n'
+               '            "playing by itself and the Next button goes to the next song of the list. NEVER say that you "\n'
+               '            "cannot open a music list or a singer\'s list. If the user names only a singer, or asks for a list, "\n'
+               '            "playlist, album or music of a topic (for example \\"nhac co vu\\"), pass song_name as "\n'
+               '            "\\"danh sách nhạc \\" followed by the singer or topic exactly as the user said it (always keep the "\n'
+               '            "words \\"danh sách nhạc\\"). If the user names one specific song, pass the song name and singer "\n'
+               '            "as the user said it. After calling, reply with one very short sentence only.",\n'),
+              # cover first
+              ('    music_media::CoverReady().store(false);\n    app.SetMusicQuery(req->song, real_idx, auto_next);\n',
+               '''    // v55: fetch the cover BEFORE the song starts. Alone on the Wi-Fi it needs < 1 s; while the stream is running it stalls for 10-30 s.
+              uint8_t* pre_tmp = nullptr;
+              bool pre_got = false;
+              if (has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {
+                  pre_tmp = static_cast<uint8_t*>(heap_caps_malloc(music_media::kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  if (pre_tmp != nullptr) {
+                      const int64_t pre_t0 = esp_timer_get_time();
+                      for (int tr = 0; tr < 2 && !pre_got && s_seq.load() == my_seq; ++tr) {
+                          if (tr > 0 && (esp_timer_get_time() - pre_t0) > 3500 * 1000) {
+                              break;   // the first attempt stalled: start the song now, the retry loop below carries on
+                          }
+                          size_t rx = 0;
+                          int st = 0;
+                          pre_got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", pre_tmp,
+                                                     music_media::kCoverBytes, &rx, &st, tr == 0 ? 3000 : 2000);
+                          const int ms = static_cast<int>((esp_timer_get_time() - pre_t0) / 1000);
+                          ESP_LOGI(TAG, "Cover before song, try %d: %s, status=%d, %u bytes, %d ms", tr + 1, pre_got ? "ok" : "FAILED", st,
+                                   static_cast<unsigned>(rx), ms);
+                          if (!pre_got) {
+                              VidLog(MusicServerBase() + "/vchunk", std::string("cover_pre=") + std::to_string(tr + 1) + ",fail,st=" + std::to_string(st) +
+                                     ",rx=" + std::to_string(rx) + ",ms=" + std::to_string(ms) + "," + VidMem());
+                          }
+                      }
+                  }
+              }
+              if (s_seq.load() != my_seq) {
+                  if (pre_tmp != nullptr) {
+                      heap_caps_free(pre_tmp);
+                  }
+                  vTaskDelete(nullptr);
+                  return;
+              }
+              music_media::CoverReady().store(false);
+              app.SetMusicQuery(req->song, real_idx, auto_next);
+          '''),
+              ('    // the cover arrives a moment after the song has started (the music screen picks it up by itself)\n    if (has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {\n',
+               '''    if (pre_got && s_seq.load() == my_seq) {
+                  memcpy(music_media::CoverBuf(), pre_tmp, music_media::kCoverBytes);
+                  music_media::CoverReady().store(true);
+              }
+              if (pre_tmp != nullptr) {
+                  heap_caps_free(pre_tmp);
+                  pre_tmp = nullptr;
+              }
+              // not fetched before the song (stalled): it arrives a moment after the song has started (the music screen picks it up by itself)
+              if (!pre_got && has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {
+          '''),
+          ])
+          print("v55 patches OK")
+
           print("config patched OK")
           PYEOF
 
@@ -9109,5 +9181,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v54-firmware
+          name: echoear-v55-firmware
           path: src/build/merged-binary.bin
