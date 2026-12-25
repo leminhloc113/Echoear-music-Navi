@@ -1,4 +1,4 @@
-name: Build EchoEar v55 + Hub 14 (Lily opens music playlists, cover fetched before the song starts)
+name: Build EchoEar v56 + Hub 14 (farm game, song position n/total, Lily next/previous/pause/resume)
 
 on:
   workflow_dispatch:
@@ -9170,6 +9170,456 @@ jobs:
           PYEOF
 
 
+      - name: Add farm game, song position n/total and Lily music tools (next, previous, pause, resume)
+        shell: bash
+        working-directory: src
+        run: |
+          cat > /tmp/farm_cc.txt <<'EOF_FARM_CC'
+          // ---------------------------------------------------------------- farm
+          // Plants grow in real time on the phone (nav_server /farm); this page only draws the state and sends taps.
+          constexpr int kFarmN = 9;
+          const char* const kSeedName[4] = {"Cà rốt", "Ngô", "Cà chua", "Dâu"};
+          const int kSeedCost[4] = {5, 10, 20, 40};
+          const int kSeedGrow[4] = {120, 300, 600, 1200};   // seconds, same table as the server
+          const uint32_t kFruit[4] = {0xFF8F00, 0xFDD835, 0xE53935, 0xD81B60};
+          panel_ui::FarmHttp g_farm_http = nullptr;
+          TaskHandle_t g_farm_task = nullptr;
+
+          struct FM {
+              int coins = 0, msg = 0, gain = 0;
+              int c[kFarmN] = {}, st[kFarmN] = {}, rem[kFarmN] = {}, w[kFarmN] = {};
+              int bi[kFarmN] = {};            // index of each plot in g.btns
+              bool have = false;
+              bool msg_on = false;
+              int sel = 1;                    // chosen seed 1..4
+              lv_obj_t* cell[kFarmN] = {};
+              lv_obj_t* plant[kFarmN] = {};
+              lv_obj_t* tl[kFarmN] = {};
+              lv_obj_t* l_coins = nullptr;
+              lv_obj_t* l_msg = nullptr;
+              uint32_t t_sec = 0, t_poll = 0, t_msg = 0;
+              std::atomic<int> net{0};        // 0 idle, 1 request waiting, 2 answer ready, 3 failed
+              char req[48] = {};
+              char ans[400] = {};
+          };
+          FM fm;
+
+          void FarmNetTask(void*) {
+              for (;;) {
+                  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                  const bool ok = g_farm_http != nullptr && g_farm_http(fm.req, fm.ans, static_cast<int>(sizeof(fm.ans)));
+                  fm.net.store(ok ? 2 : 3);
+              }
+          }
+
+          bool FarmSend(const char* q) {
+              if (g_farm_task == nullptr || g_farm_http == nullptr || fm.net.load() != 0) {
+                  return false;
+              }
+              snprintf(fm.req, sizeof(fm.req), "%s", q);
+              fm.net.store(1);
+              xTaskNotifyGive(g_farm_task);
+              return true;
+          }
+
+          void FarmSetMsg(const char* s) {
+              if (fm.l_msg == nullptr) {
+                  return;
+              }
+              lv_label_set_text(fm.l_msg, s);
+              fm.msg_on = s[0] != 0;
+              fm.t_msg = lv_tick_get();
+          }
+
+          void FarmSeedStyle() {
+              for (int k = 0; k < 4; ++k) {
+                  Btn* b = FindBtn(kBtnFaSeed0 + k);
+                  if (b == nullptr) {
+                      continue;
+                  }
+                  b->color = (k + 1 == fm.sel) ? 0x1B7A3E : 0x16365F;
+                  lv_obj_set_style_bg_color(b->box, lv_color_hex(b->color), 0);
+                  lv_obj_set_style_border_width(b->box, (k + 1 == fm.sel) ? 2 : 0, 0);
+                  lv_obj_set_style_border_color(b->box, lv_color_hex(0xFFFFFF), 0);
+              }
+          }
+
+          void FarmDraw() {
+              char b[48];
+              snprintf(b, sizeof(b), "Xu: %d", fm.coins);
+              lv_label_set_text(fm.l_coins, b);
+              for (int i = 0; i < kFarmN; ++i) {
+                  const int st = fm.have ? fm.st[i] : 0;
+                  const int ci = fm.c[i] - 1;
+                  const bool wet = st != 0 && fm.w[i] != 0;
+                  const uint32_t soil = st == 0 ? 0x6B4423 : (wet ? 0x3E2A18 : 0x5A3A1E);
+                  lv_obj_set_style_bg_color(fm.cell[i], lv_color_hex(soil), 0);
+                  lv_obj_set_style_border_width(fm.cell[i], wet ? 2 : 0, 0);
+                  lv_obj_set_style_border_color(fm.cell[i], lv_color_hex(0x4FC3F7), 0);
+                  g.btns[fm.bi[i]].color = soil;
+                  lv_obj_t* pl = fm.plant[i];
+                  if (st == 0 || ci < 0 || ci > 3) {
+                      lv_obj_add_flag(pl, LV_OBJ_FLAG_HIDDEN);
+                      lv_label_set_text(fm.tl[i], "");
+                      continue;
+                  }
+                  lv_obj_remove_flag(pl, LV_OBJ_FLAG_HIDDEN);
+                  if (st == 1) {
+                      lv_obj_set_size(pl, 8, 10);
+                      lv_obj_set_pos(pl, 23, 22);
+                      lv_obj_set_style_radius(pl, 4, 0);
+                      lv_obj_set_style_bg_color(pl, lv_color_hex(0x7CB342), 0);
+                  } else if (st == 2) {
+                      lv_obj_set_size(pl, 10, 22);
+                      lv_obj_set_pos(pl, 22, 10);
+                      lv_obj_set_style_radius(pl, 4, 0);
+                      lv_obj_set_style_bg_color(pl, lv_color_hex(0x558B2F), 0);
+                  } else {
+                      lv_obj_set_size(pl, 26, 26);
+                      lv_obj_set_pos(pl, 14, 5);
+                      lv_obj_set_style_radius(pl, 13, 0);
+                      lv_obj_set_style_bg_color(pl, lv_color_hex(kFruit[ci]), 0);
+                  }
+                  if (st == 3) {
+                      lv_label_set_text(fm.tl[i], "Chín!");
+                      lv_obj_set_style_text_color(fm.tl[i], lv_color_hex(0xB9F6CA), 0);
+                  } else {
+                      const int r = fm.rem[i];
+                      if (r >= 60) {
+                          snprintf(b, sizeof(b), "%d:%02d", r / 60, r % 60);
+                      } else {
+                          snprintf(b, sizeof(b), "%ds", r);
+                      }
+                      lv_label_set_text(fm.tl[i], b);
+                      lv_obj_set_style_text_color(fm.tl[i], lv_color_hex(0xFFFFFF), 0);
+                  }
+              }
+          }
+
+          bool FarmParse(const char* s) {
+              constexpr int kInts = 3 + 4 * kFarmN;
+              int v[kInts];
+              int n = 0;
+              const char* p = s;
+              while (n < kInts) {
+                  char* e = nullptr;
+                  const long x = strtol(p, &e, 10);
+                  if (e == p) {
+                      break;
+                  }
+                  v[n++] = static_cast<int>(x);
+                  p = e;
+              }
+              if (n < kInts) {
+                  return false;
+              }
+              fm.coins = v[0];
+              fm.msg = v[1];
+              fm.gain = v[2];
+              for (int i = 0; i < kFarmN; ++i) {
+                  fm.c[i] = v[3 + 4 * i];
+                  fm.st[i] = v[4 + 4 * i];
+                  fm.rem[i] = v[5 + 4 * i];
+                  fm.w[i] = v[6 + 4 * i];
+              }
+              return true;
+          }
+
+          void FarmMsgFor(int msg, int gain) {
+              char b[48];
+              switch (msg) {
+                  case 1: FarmSetMsg("Đã gieo hạt"); break;
+                  case 2: FarmSetMsg("Đã tưới nước"); break;
+                  case 3:
+                      snprintf(b, sizeof(b), "Thu hoạch: +%d xu", gain);
+                      FarmSetMsg(b);
+                      break;
+                  case 4: FarmSetMsg("Không đủ xu"); break;
+                  case 5: FarmSetMsg("Ô không hợp lệ"); break;
+                  case 6: FarmSetMsg("Cây này đã tưới rồi"); break;
+                  case 7: FarmSetMsg("Hết xu: tặng 5 xu"); break;
+                  default: break;
+              }
+          }
+
+          void FarmEnter() {
+              fm.have = false;
+              fm.msg_on = false;
+              if (g_farm_task == nullptr) {
+                  if (xTaskCreateWithCaps(FarmNetTask, "farm_net", 8192, nullptr, 2, &g_farm_task, MALLOC_CAP_SPIRAM) != pdPASS) {
+                      g_farm_task = nullptr;
+                  }
+              }
+              FarmSeedStyle();
+              FarmDraw();
+              if (g_farm_task == nullptr) {
+                  FarmSetMsg("Thiếu bộ nhớ");
+                  return;
+              }
+              FarmSetMsg("Đang tải...");
+              fm.t_poll = lv_tick_get();
+              FarmSend("op=state");
+          }
+
+          void FarmTap(int i) {
+              if (!fm.have || fm.net.load() != 0) {
+                  return;   // still waiting for the phone: ignore
+              }
+              char q[48];
+              snprintf(q, sizeof(q), "op=act&i=%d&c=%d", i, fm.sel);
+              FarmSend(q);
+              fm.t_poll = lv_tick_get();
+          }
+
+          void FarmFrame() {
+              const uint32_t now = lv_tick_get();
+              const int n = fm.net.load();
+              if (n == 2) {
+                  if (FarmParse(fm.ans)) {
+                      const bool first = !fm.have;
+                      fm.have = true;
+                      fm.t_sec = now;
+                      if (first && fm.msg == 0) {
+                          FarmSetMsg("");   // drop "Đang tải..."
+                      }
+                      FarmMsgFor(fm.msg, fm.gain);
+                      FarmDraw();
+                  } else {
+                      FarmSetMsg("Dữ liệu lỗi");
+                  }
+                  fm.net.store(0);
+              } else if (n == 3) {
+                  FarmSetMsg("Không nối được điện thoại");
+                  fm.net.store(0);
+                  fm.t_poll = now;
+              }
+              if (fm.have && lv_tick_elaps(fm.t_sec) >= 1000) {
+                  const int k = static_cast<int>(lv_tick_elaps(fm.t_sec) / 1000);
+                  fm.t_sec += static_cast<uint32_t>(k) * 1000u;
+                  for (int i = 0; i < kFarmN; ++i) {
+                      if (fm.st[i] != 1 && fm.st[i] != 2) {
+                          continue;
+                      }
+                      fm.rem[i] -= k;
+                      if (fm.rem[i] <= 0) {
+                          fm.rem[i] = 0;
+                          fm.st[i] = 3;
+                      } else {
+                          const int ci = fm.c[i] - 1;
+                          if (ci >= 0 && ci < 4) {
+                              const int total = kSeedGrow[ci] * (fm.w[i] ? 7 : 10) / 10;
+                              fm.st[i] = (fm.rem[i] * 3 <= total * 2) ? 2 : 1;
+                          }
+                      }
+                  }
+                  FarmDraw();
+              }
+              if (fm.net.load() == 0 && lv_tick_elaps(fm.t_poll) >= 20000) {
+                  fm.t_poll = now;
+                  FarmSend("op=state");   // resync with the phone
+              }
+              if (fm.msg_on && lv_tick_elaps(fm.t_msg) > 3000) {
+                  FarmSetMsg("");
+              }
+          }
+
+          void BuildFarm(lv_obj_t* p) {
+              Box(p, 0, 0, 360, 360, 0, 0x2E5E2A);
+              fm.l_coins = Text(p, &music_font_cur, kYellow, 100, 38, 160, LV_TEXT_ALIGN_CENTER, "Xu: 0");
+              fm.l_msg = Text(p, &music_font_time, 0xFFFFFF, 60, 62, 240, LV_TEXT_ALIGN_CENTER, "");
+              for (int i = 0; i < kFarmN; ++i) {
+                  const int x = 95 + (i % 3) * 58;
+                  const int y = 84 + (i / 3) * 58;
+                  const int b = AddBtn(kFarm, kBtnFaPlot0 + i, x, y, 54, 54, "", 0x6B4423, &music_font_time);
+                  fm.bi[i] = b;
+                  fm.cell[i] = g.btns[b].box;
+                  fm.plant[i] = Box(fm.cell[i], 22, 10, 10, 22, 4, 0x558B2F);
+                  lv_obj_add_flag(fm.plant[i], LV_OBJ_FLAG_HIDDEN);
+                  fm.tl[i] = Text(fm.cell[i], &music_font_time, 0xFFFFFF, 0, 34, 54, LV_TEXT_ALIGN_CENTER, "");
+              }
+              for (int k = 0; k < 4; ++k) {
+                  const int b = AddBtn(kFarm, kBtnFaSeed0 + k, 48 + k * 66, 262, 64, 40, "", 0x16365F, &music_font_time);
+                  char t[40];
+                  snprintf(t, sizeof(t), "%s\n%d xu", kSeedName[k], kSeedCost[k]);
+                  lv_label_set_text(g.btns[b].lbl, t);
+              }
+              AddBtn(kFarm, kBtnFaExit, 145, 308, 70, 28, "Thoát", 0x16365F, &music_font_cur);
+          }
+          EOF_FARM_CC
+          cat > /tmp/patch_farm.py <<'EOF_PATCH_FARM'
+          import re, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])          # cay ma da vá: .../main
+          fm_cc = Path(sys.argv[2]).read_text(encoding="utf-8")
+
+          def sub1(text, old, new, what):
+              assert text.count(old) == 1, "diem neo %s: %d lan" % (what, text.count(old))
+              return text.replace(old, new)
+
+          # ---- panel_ui.h
+          h = root / "display" / "panel_ui.h"
+          t = h.read_text(encoding="utf-8")
+          t = sub1(t, "void Show(int width, int height);",
+                   "// farm game: idle_hub.cc does the HTTP call (GET <nav server>/farm?<query>, text answer into out)\n"
+                   "using FarmHttp = bool (*)(const char* query, char* out, int cap);\n"
+                   "void SetFarmHttp(FarmHttp f);\n\n"
+                   "void Show(int width, int height);", "h Show")
+          h.write_text(t, encoding="utf-8")
+
+          # ---- panel_ui.cc
+          c = root / "display" / "panel_ui.cc"
+          t = c.read_text(encoding="utf-8")
+          t = sub1(t, "kFlappy = 5, kChess = 6 };\nconstexpr int kPages = 7;",
+                   "kFlappy = 5, kChess = 6, kFarm = 7 };\nconstexpr int kPages = 8;", "enum Page")
+          t = sub1(t, "kBtnCNew, kBtnCLevel,\n",
+                   "kBtnCNew, kBtnCLevel,\n    kBtnGFarm, kBtnFaExit,\n    kBtnFaPlot0 = 27,   // 27..35: the nine plots\n"
+                   "    kBtnFaSeed0 = 36,   // 36..39: the four seeds\n", "enum Btn")
+          t = sub1(t, "g_game_on.store(p == kFlappy || p == kChess);",
+                   "g_game_on.store(p == kFlappy || p == kChess || p == kFarm);", "game_on")
+          t = sub1(t, "void BuildGames(lv_obj_t* p) {", fm_cc + "void BuildGames(lv_obj_t* p) {", "BuildGames")
+          t = sub1(t, '    Text(p, &music_font_cur, kGrey, 60, 206, 240, LV_TEXT_ALIGN_CENTER, "Cờ đam, cờ gánh, cờ tướng: sắp có");',
+                   '    AddBtn(kGames, kBtnGFarm, 62, 204, 236, 44, "Nông trại", 0x2E7D32, &music_font_cur);\n'
+                   '    Text(p, &music_font_cur, kGrey, 60, 258, 240, LV_TEXT_ALIGN_CENTER, "Cờ đam, cờ gánh, cờ tướng: sắp có");', "games list")
+          t = sub1(t, "    BuildChess(g.pg[kChess]);\n    SetPageInternal(kMain);",
+                   "    BuildChess(g.pg[kChess]);\n    BuildFarm(g.pg[kFarm]);\n    SetPageInternal(kMain);", "Build")
+          t = sub1(t, "        case kBtnFExit:\n        case kBtnCExit:\n",
+                   "        case kBtnGFarm:\n            g.game_from = kGames;\n            SetPageInternal(kFarm);\n            FarmEnter();\n            break;\n"
+                   "        case kBtnFExit:\n        case kBtnCExit:\n        case kBtnFaExit:\n", "Activate exit")
+          t = sub1(t, "        default:\n            if (id >= kBtnApp0 && id < kBtnApp0 + kAppCount) {",
+                   "        default:\n            if (id >= kBtnFaPlot0 && id < kBtnFaPlot0 + kFarmN) {\n                FarmTap(id - kBtnFaPlot0);\n"
+                   "            } else if (id >= kBtnFaSeed0 && id < kBtnFaSeed0 + 4) {\n                fm.sel = id - kBtnFaSeed0 + 1;\n"
+                   "                FarmSeedStyle();\n            } else if (id >= kBtnApp0 && id < kBtnApp0 + kAppCount) {", "Activate default")
+          t = sub1(t, "    if (g.page == kChess) {\n        ChessFrame();\n        return;\n    }",
+                   "    if (g.page == kChess) {\n        ChessFrame();\n        return;\n    }\n    if (g.page == kFarm) {\n        FarmFrame();\n        return;\n    }", "Update")
+          t = sub1(t, "bool Visible() { return g.visible; }",
+                   "void SetFarmHttp(FarmHttp f) { g_farm_http = f; }\n\nbool Visible() { return g.visible; }", "SetFarmHttp")
+          c.write_text(t, encoding="utf-8")
+
+          # ---- idle_hub.cc
+          i = root / "idle_hub.cc"
+          t = i.read_text(encoding="utf-8")
+          t = sub1(t, "#if configUSE_TRACE_FACILITY\n// free stack of every task",
+                   '// farm game: one GET to the phone, text answer copied into out (false when it fails)\n'
+                   'bool FarmHttpGet(const char* query, char* out, int cap) {\n'
+                   '    const std::string url = Base() + "/farm?" + query;\n'
+                   '    auto http = Board::GetInstance().GetNetwork()->CreateHttp(4);\n'
+                   '    http->SetTimeout(4000);\n'
+                   '    if (!http->Open("GET", url)) {\n        return false;\n    }\n'
+                   '    bool ok = false;\n    auto status = http->GetStatusCode();\n'
+                   '    if (status && *status == 200) {\n'
+                   '        const std::string body = http->ReadAll();\n'
+                   '        if (!body.empty() && static_cast<int>(body.size()) < cap) {\n'
+                   '            memcpy(out, body.c_str(), body.size() + 1);\n            ok = true;\n        }\n    }\n'
+                   '    http->Close();\n    return ok;\n}\n\n'
+                   "#if configUSE_TRACE_FACILITY\n// free stack of every task", "FarmHttpGet")
+          t = sub1(t, '    if (xTaskCreate(PollTask, "idle_poll", 4608, nullptr, 2, nullptr) != pdPASS) {',
+                   '    panel_ui::SetFarmHttp(FarmHttpGet);\n    if (xTaskCreate(PollTask, "idle_poll", 4608, nullptr, 2, nullptr) != pdPASS) {', "Tick")
+          i.write_text(t, encoding="utf-8")
+          print("farm patches OK")
+          EOF_PATCH_FARM
+          cat > /tmp/patch_music56.py <<'EOF_PATCH_MUSIC'
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])   # .../main
+
+          def sub1(text, old, new, what):
+              assert text.count(old) == 1, "diem neo %s: %d lan" % (what, text.count(old))
+              return text.replace(old, new)
+
+          def edit(rel, fn):
+              p = root / rel
+              t = p.read_text(encoding="utf-8")
+              t = fn(t)
+              p.write_text(t, encoding="utf-8")
+
+          # (y) number of songs of the list, kept in the session
+          edit("audio/music_media.h", lambda t: sub1(t, "    bool auto_next = false;       // playlist: start the next result when the song ends\n",
+               "    bool auto_next = false;       // playlist: start the next result when the song ends\n"
+               "    int total = 0;                // songs in the list (0 = unknown), shown as idx+1/total\n", "Session total"))
+          edit("application.h", lambda t: sub1(t, "void SetMusicQuery(std::string query, int idx, bool auto_next);",
+               "void SetMusicQuery(std::string query, int idx, bool auto_next, int total = 0);", "h SetMusicQuery"))
+          def app_cc(t):
+              t = sub1(t, "void Application::SetMusicQuery(std::string query, int idx, bool auto_next) {\n    Schedule([q = std::move(query), idx, auto_next]() {",
+                       "void Application::SetMusicQuery(std::string query, int idx, bool auto_next, int total) {\n    Schedule([q = std::move(query), idx, auto_next, total]() {", "cc SetMusicQuery head")
+              t = sub1(t, "        s.auto_next = auto_next;\n    });", "        s.auto_next = auto_next;\n        s.total = total;\n    });", "cc SetMusicQuery body")
+              return t
+          edit("application.cc", app_cc)
+          def mcp(t):
+              t = sub1(t, "    bool auto_next = false;\n\n    {\n        auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);",
+                       "    bool auto_next = false;\n    int list_total = 0;\n\n    {\n        auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);", "list_total decl")
+              t = sub1(t, "                    auto_next = cJSON_IsTrue(cJSON_GetObjectItem(root, \"auto_next\"));\n",
+                       "                    auto_next = cJSON_IsTrue(cJSON_GetObjectItem(root, \"auto_next\"));\n"
+                       "                    auto json_total = cJSON_GetObjectItem(root, \"total\");\n"
+                       "                    if (cJSON_IsNumber(json_total)) {\n                        list_total = static_cast<int>(json_total->valuedouble);\n                    }\n", "parse total")
+              t = sub1(t, "app.SetMusicQuery(req->song, real_idx, auto_next);", "app.SetMusicQuery(req->song, real_idx, auto_next, list_total);", "call SetMusicQuery")
+              # (z) Lily tools
+              t = sub1(t, '''    // Restore the original tools list to the end of the tools list
+              tools_.insert(tools_.end(), std::make_move_iterator(original_tools.begin()),''',
+          '''    AddTool("self.music.next",
+                      "Skip to the NEXT song of the music that is playing (or of the playlist). Use it when the user says "
+                      "next song, skip, change song, play another one. After calling, reply with one very short sentence only.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          Application::GetInstance().MusicTransport(3, 0);
+                          return true;
+                      });
+
+              AddTool("self.music.previous",
+                      "Go back to the PREVIOUS song of the music that is playing (or of the playlist). Use it when the user says "
+                      "previous song, go back, play the last one again. After calling, reply with one very short sentence only.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          Application::GetInstance().MusicTransport(4, 0);
+                          return true;
+                      });
+
+              AddTool("self.music.pause",
+                      "Pause the song that is playing now, so it can be resumed later from the same place. Use it when the user "
+                      "says pause, wait, hold on. (To end the music completely use self.music.stop.) "
+                      "After calling, reply with one very short sentence only.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          if (!music_media::Paused().load()) {
+                              Application::GetInstance().MusicTransport(0, 0);
+                          }
+                          return true;
+                      });
+
+              AddTool("self.music.resume",
+                      "Resume the song that was paused. Use it when the user says continue, resume, keep playing. "
+                      "After calling, reply with one very short sentence only.",
+                      PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          if (music_media::Paused().load()) {
+                              Application::GetInstance().MusicTransport(0, 0);
+                          }
+                          return true;
+                      });
+
+              // Restore the original tools list to the end of the tools list
+              tools_.insert(tools_.end(), std::make_move_iterator(original_tools.begin()),''', "Lily music tools")
+              return t
+          edit("mcp_server.cc", mcp)
+          def mui(t):
+              return sub1(t, '''    lv_label_set_text(u.source_lbl, name);
+              lv_obj_set_style_bg_color(u.source_pill, lv_color_hex(color), 0);''',
+          '''    {
+                  const auto& ss = music_media::Sess();
+                  char buf[56];
+                  if (ss.total > 1 && ss.idx >= 0 && ss.idx < ss.total) {
+                      snprintf(buf, sizeof(buf), "%s %d/%d", name, ss.idx + 1, ss.total);
+                  } else {
+                      snprintf(buf, sizeof(buf), "%s", name);
+                  }
+                  lv_label_set_text(u.source_lbl, buf);
+              }
+              lv_obj_set_style_bg_color(u.source_pill, lv_color_hex(color), 0);''', "source label")
+          edit("display/music_ui.cc", mui)
+          print("music56 patches OK")
+          EOF_PATCH_MUSIC
+          python3 /tmp/patch_farm.py main /tmp/farm_cc.txt
+          python3 /tmp/patch_music56.py main
+
       - name: Build
         shell: bash
         working-directory: src
@@ -9181,5 +9631,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v55-firmware
+          name: echoear-v56-firmware
           path: src/build/merged-binary.bin
