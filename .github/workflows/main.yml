@@ -1,4 +1,4 @@
-name: Build EchoEar v52 + Hub 14 (v50 idle screen, battery from corrected voltage, own countdown, slower nav polling)
+name: Build EchoEar v53 + Hub 14 (opus stack in PSRAM, faster wake, stop button, redraw after clock)
 
 on:
   workflow_dispatch:
@@ -4615,7 +4615,7 @@ jobs:
                   return;
               }
               started = true;
-              if (xTaskCreate(PollTask, "nav_poll", 8192, nullptr, 2, nullptr) != pdPASS) {
+              if (xTaskCreate(PollTask, "nav_poll", 6144, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the poll task");
               }
               if (xTaskCreate(ViewTask, "nav_view", 6144, nullptr, 2, nullptr) != pdPASS) {
@@ -4762,7 +4762,7 @@ jobs:
               xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);  // waits for a render pass in progress
               hide();
               xSemaphoreGiveRecursive(s_lv_mtx);
-              for (int i = 0; i < 50 && s_lv_pending.load() != nullptr; ++i) {
+              for (int i = 0; i < 100 && s_lv_pending.load() != nullptr; ++i) {
                   vTaskDelay(pdMS_TO_TICKS(10));
               }
               if (hide == idle_ui::Hide) {
@@ -4772,6 +4772,10 @@ jobs:
               if (handle != nullptr) {
                   emote_set_anim_visible(handle, true);
                   emote_notify_all_refresh(handle);
+                  if (hide == idle_ui::Hide) {   // waking from the clock: the first refresh can be lost when memory is short, repeat it once
+                      vTaskDelay(pdMS_TO_TICKS(300));
+                      emote_notify_all_refresh(handle);
+                  }
               }
           }
 
@@ -5418,8 +5422,8 @@ jobs:
               lv_area_t a;
               lv_obj_get_coords(lv_event_get_target_obj(e), &a);
               const float w = static_cast<float>(lv_area_get_width(&a));
-              const float h = static_cast<float>(lv_area_get_height(&a));
-              const float x0 = a.x1, y0 = a.y1;
+              const float h = static_cast<float>(lv_area_get_height(&a)) - 3.0f;
+              const float x0 = a.x1, y0 = a.y1 + 3.0f;   // 3 px lower: the terminal no longer touches the divider line above
               uint32_t col = 0x4CD964;
               if (g.batt >= 0 && g.batt < 15) {
                   col = 0xFF5252;
@@ -7818,11 +7822,11 @@ jobs:
                   return;
               }
               started = true;
-              if (xTaskCreate(PollTask, "idle_poll", 6144, nullptr, 2, nullptr) != pdPASS) {
+              if (xTaskCreate(PollTask, "idle_poll", 4608, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the poll task");
               }
               g_touch_q = xQueueCreate(24, sizeof(TouchMsg));
-              if (xTaskCreate(ViewTask, "idle_view", 8192, nullptr, 2, nullptr) != pdPASS) {
+              if (xTaskCreate(ViewTask, "idle_view", 5120, nullptr, 2, nullptr) != pdPASS) {
                   ESP_LOGE(TAG, "cannot start the view task");
               }
           }
@@ -8744,7 +8748,7 @@ jobs:
           # allow task stacks in external RAM (the chess search task uses one, internal RAM is scarce)
           edit(main / "boards" / "espressif" / "esp-vocat" / "config.json", [(
               '"CONFIG_FLASH_EXPRESSION_ASSETS=y"',
-              '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y",\n                 "CONFIG_FREERTOS_USE_TRACE_FACILITY=y"')])
+              '"CONFIG_FLASH_EXPRESSION_ASSETS=y",\n                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",\n                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",\n                 "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",\n                 "CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y",\n                 "CONFIG_FREERTOS_USE_TRACE_FACILITY=y",\n                 "CONFIG_SEND_WAKE_WORD_DATA=n"')])
           # ---- battery: the percent comes from a TI fuel gauge (BQ27220, address 0x55) that reports far too low at the low end.
           #      Log its raw voltage/current and, while discharging, show a percent computed from the cell voltage instead.
           edit(main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc", [
@@ -8897,6 +8901,91 @@ jobs:
                '    if (phase == 0) {\n        mode = 0;\n        if (s.active && GetDeviceState() == kDeviceStateNotifying && !nav_hub::Visible() && music_ui::TapMute(x, y)) {\n            return true;   // mute button\n        }\n        if (!s.active || GetDeviceState()'),
           ])
           print("music screen patched OK")
+          # ---- v53: Stop button next to the mute button ----
+          edit(main / "display" / "music_ui.h", [
+              ('bool TapMute(int x, int y);\n',
+               'bool TapMute(int x, int y);\n// Tap on the stop button next to it: returns true when the tap hit it (the caller stops the music).\nbool TapStop(int x, int y);\n'),
+          ])
+          edit(main / "display" / "music_ui.cc", [
+              ('    int mute_cy = 0;\n',
+               '    int mute_cy = 0;\n    lv_obj_t* stop = nullptr;   // round stop button next to the mute button\n    int stop_cx = 0;\n    int stop_cy = 0;\n'),
+              ('        u.mute_cx = width_ / 2;\n',
+               '        u.mute_cx = width_ / 2 - 20;\n'),
+              ('        lv_obj_add_event_cb(u.mute, MuteDraw, LV_EVENT_DRAW_MAIN, nullptr);\n    }\n    g_screen_up.store(true);\n',
+               '        lv_obj_add_event_cb(u.mute, MuteDraw, LV_EVENT_DRAW_MAIN, nullptr);\n\n        u.stop = MakeBox(u.screen);\n        lv_obj_set_size(u.stop, 26, 26);\n        u.stop_cx = width_ / 2 + 20;\n        u.stop_cy = height_ - 16;\n        lv_obj_set_pos(u.stop, u.stop_cx - 13, u.stop_cy - 13);\n        lv_obj_add_event_cb(u.stop, StopDraw, LV_EVENT_DRAW_MAIN, nullptr);\n    }\n    g_screen_up.store(true);\n'),
+              ('void MusicTick(lv_timer_t*) {\n    MusicUi& u = g_mu;\n\n    if (g_mute_dirty',
+               """// Stop button: a white square in a round button with a red rim
+          void StopDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_obj_t* obj = lv_event_get_target_obj(e);
+              lv_area_t b;
+              lv_obj_get_coords(obj, &b);
+              const int cx = (b.x1 + b.x2) / 2;
+              const int cy = (b.y1 + b.y2) / 2;
+              lv_draw_rect_dsc_t r;
+              lv_draw_rect_dsc_init(&r);
+              r.bg_opa = LV_OPA_70;
+              r.bg_color = lv_color_hex(0x10181C);
+              r.radius = LV_RADIUS_CIRCLE;
+              r.border_width = 1;
+              r.border_opa = LV_OPA_70;
+              r.border_color = lv_color_hex(0xFF5252);
+              lv_area_t circle = {cx - 12, cy - 12, cx + 12, cy + 12};
+              lv_draw_rect(layer, &r, &circle);
+              lv_draw_rect_dsc_t sq;
+              lv_draw_rect_dsc_init(&sq);
+              sq.bg_opa = LV_OPA_COVER;
+              sq.bg_color = lv_color_hex(0xFFFFFF);
+              sq.radius = 2;
+              lv_area_t box = {cx - 5, cy - 5, cx + 5, cy + 5};
+              lv_draw_rect(layer, &sq, &box);
+          }
+
+          void MusicTick(lv_timer_t*) {
+              MusicUi& u = g_mu;
+
+              if (g_mute_dirty"""),
+              ('void Hide() {\n    g_screen_up.store(false);\n',
+               'bool TapStop(int x, int y) {\n    if (!g_screen_up.load()) {\n        return false;\n    }\n    const int dx = x - g_mu.stop_cx;\n    const int dy = y - g_mu.stop_cy;\n    return dx * dx + dy * dy <= 16 * 16;\n}\n\nvoid Hide() {\n    g_screen_up.store(false);\n'),
+          ])
+          edit(main / "application.cc", [
+              ('            return true;   // mute button\n        }\n',
+               '            return true;   // mute button\n        }\n        if (s.active && GetDeviceState() == kDeviceStateNotifying && !nav_hub::Visible() && music_ui::TapStop(x, y)) {\n            StopMusic();   // stop button: same as telling Lily to stop the music\n            return true;\n        }\n'),
+          ])
+          print("stop button patched OK")
+
+          # ---- v53: the opus codec task keeps its 24 KB stack in PSRAM (only the small task control block stays in internal RAM) ----
+          edit(main / "audio" / "audio_service.cc", [
+              ('#include <esp_log.h>\n', '#include <esp_log.h>\n#include <esp_heap_caps.h>\n'),
+              ('''    xTaskCreate(
+                  [](void* arg) {
+                      AudioService* audio_service = (AudioService*)arg;
+                      audio_service->OpusCodecTask();
+                      vTaskDelete(NULL);
+                  },
+                  "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+          ''',
+               """    {
+                  constexpr size_t kOpusStackBytes = 2048 * 12;
+                  static StaticTask_t* opus_tcb = static_cast<StaticTask_t*>(
+                      heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+                  static StackType_t* opus_stack = static_cast<StackType_t*>(
+                      heap_caps_malloc(kOpusStackBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  auto opus_fn = [](void* arg) {
+                      AudioService* audio_service = (AudioService*)arg;
+                      audio_service->OpusCodecTask();
+                      vTaskDelete(NULL);
+                  };
+                  if (opus_tcb != nullptr && opus_stack != nullptr) {
+                      opus_codec_task_handle_ =
+                          xTaskCreateStatic(opus_fn, "opus_codec", kOpusStackBytes, this, 2, opus_stack, opus_tcb);
+                  } else {   // no PSRAM block: fall back to the normal task
+                      xTaskCreate(opus_fn, "opus_codec", kOpusStackBytes, this, 2, &opus_codec_task_handle_);
+                  }
+              }
+          """),
+          ])
+          print("opus stack patched OK")
 
           print("config patched OK")
           PYEOF
@@ -8913,5 +9002,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v52-firmware
+          name: echoear-v53-firmware
           path: src/build/merged-binary.bin
