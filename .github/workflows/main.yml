@@ -1,4 +1,4 @@
-name: Build EchoEar v53 + Hub 14 (opus stack in PSRAM, faster wake, stop button, redraw after clock)
+name: Build EchoEar v54 + Hub 14 ("Da, em nghe" on wake, cover after song start with diagnostics, nav poll paused during music)
 
 on:
   workflow_dispatch:
@@ -8987,6 +8987,113 @@ jobs:
           ])
           print("opus stack patched OK")
 
+          # ===================================================================================
+          # v54: "Da, em nghe" on wake, cover fetched after the song is stable (with diagnostics), nav poll paused during music
+          # ===================================================================================
+          import base64
+
+          # ---- (v) local acknowledgement clip (Lily's own voice, 0.9 s, Opus/Ogg 48 kHz mono) ----
+          (main / "assets" / "common").mkdir(parents=True, exist_ok=True)
+          (main / "assets" / "common" / "da_em_nghe.ogg").write_bytes(base64.b64decode("T2dnUwACAAAAAAAAAAB5LaNQAAAAAMet0oIBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAHkto1ABAAAAwXLOoAE+T3B1c1RhZ3MNAAAATGF2ZjYwLjE2LjEwMAEAAAAdAAAAZW5jb2Rlcj1MYXZjNjAuMzEuMTAyIGxpYm9wdXNPZ2dTAASHqAAAAAAAAHkto1ACAAAAHv4rKA+d4s3b0aakjpuLeIWEtIN7gy8yDA3Pme5JrQROD4fj7wlLBdwZAFWHjxshoM8DDpRGiTtQm6q9N1FKfDhRUR/glPEYh2jZiuR1mVHGNmfCeh44rhcDj9YjolzXnVccqbF9VxESxn9uaVEaWvmqi7LXXtOaCBmYlgkdIRGjSZ476G/PujlPj7OrBAqS2Gaq7Kwi1a1sol4ZS6lvmHopSIAQBnwg2GVMx0yovCnze4M/U4BvVO5A0QuclV3OgZlpfUHkFH1fiZnRI21aCIXJw5azJPzXD/WgCggTZJMcxuHoHbDE2r86pqNZ4wtYNGqM/ZxNHUqkONxbACR5rZxm7yWycNjYZOn/scM0xdBIexGbKkRQF+zFtOjD74ZHyyCvb8s6UMiUAvdQsmHk6ak7CfWZW/6xLkZaZ4I23OriMZwuRCioq8wVBq8z6WWl6Jel/rMKlnUlnX2ZbMWjOvekQsapqSC7pMuqD0COACizYsgf9Tgnw+hmSPslNz8aXpRykzUd4oFsY7SeLMxRVgfst3uDP0atDr1wzlJMAJOtf4RH/sI94nKPdVa0hIMXwrtQ9UtaVfrbfRcBltq+ThYbbBIBq5MZO7/ZUlB0sTnwkGHc6fuuJ9KOYw8YtZmPEnQSHHh5d6JK4WnsXJu9XacJeAFqg8VAU0OFTtx/13nLHnrfWn5RS2ol63MGNYeBEmFlGVXD79xAK2urrXadQuqdTs02YXBcWdaJks737zbt6WuFXum80Eu5Qq5gHn42ZQ8fIGImuFw8UtgvKp84gDc7OICQ1UW3yZXOeoXOnY17g0dHrTqJufIzPP0DIkd288HPE/Yf1SIt3AGKULtB76zYKxxSXiIFWMuledQ1jBCnuZsbxkRqb7HlCkMGqdlirkjpK7tPKVfbRLysXiNIYf1hTCEn7XCM8H9wZDfKCCr3w4pg+AK9a2bhVNG7yplQmt4cViighe1PqFJJjavhT1j/ELNcniQqw8soojLp4+f6roMvCfZppyUG1DYPvAUGpiJRx4gsrrKxAOh7yGB6JBodldqHOV9QhADG19pV/BajJXiaRSWGIrHeK0SUBCu2hTwrAk02RKLrS4B7gzxDpVCg6pMIchijiqsBVGYJRFLoZPc0u0h7xVPvJ0t/nWeS8bFlsLlP6DjGim/Cj6mEHJU9VpoImwG81nlpps6uMMvELQRcvgmhte8pIJi+dZ5QprQA19JYcwvxH6J1nikU5gLH1UdL4pS4bSdwF4NRas5B/ZH8JLTB7JkTVh2lrKnfx1Wy1UZXA45JDCYw4xktonNCCuXkKKp0xuOuEKii0hQ7eBxhJTNR2C8M4YeI9Tk7+Pt4pKQYE/XHEkXpBP1NGQAbw28ExpJs9BOdiVjrHUSVSe60BqCz5cjPICPGArfDn26X0J0P1b7PUXwHeP4NlN3N71q0/nMJTcvyM4K726/Ba66K0Tft60tgdj6vsJAqAElcO9Fw5QZSdgxG7eL3SuIiVcSYVv8RzDdync/NQ3v8gVRGLR9L8u96SJJylJPcnhd8o4P80j347OaIikj/aOERCdKp1+LXeZGfHffMUDB4YuXcMzMETke3CHAJ3YnJksBY6SWv2A7AOO4OMuNS95/DcSXCWGnyZz6HhwBETtFaU4W0J5ZlSC3ftc5E0WRgcaSSQEL4jbPV5PejhDOGpmOME6DnZOdrCMXxtUxDJ88avcCNCjdLeUUjAEkX5gv/0H+WXP0MlOZGQdkBtwknBPN+kNPsR3quHuLQT/6s0C5VkpFWh+RF+CRo44BiLje4yaFD3c61k1RjqK8t9N6dE3UeHq2D7ljm5BWNLIlcR7JhF/jk9ySEm3oM8SVBkyVRn4wnpJodTHLKkyrt1LaljLbbZs+I3PHAhOcsjUX7p2DGMQrsFZOlZ9ANjoUCLozOALYUnd3wiHQkgdh/ZjCngjyXTZnKf28uwKTAJKcaZ2dAbfEFl30QDyoat8Ofh7StVS6QdEzZttga7lawayHcOFOHrFhY5medNsGD5U+5WLtyOpRyCTYV4J/GBnzu3h/F0O+Oj/xx2LH69GxRPvueIi4D7vUF+rZeKlswnQ8LLqH5D3ZRGUz18le8eOV5ih/9dPhF4mNLirjPGKy37u9GPnYuqMDIExPe4K6XF/+8Nz/6K9QpGnX5ygIzarHTXiR8Q0rf6R/g1+dTVAacdMzr+b9Vgg+g+hi7oCkWLyDIIFjoGi2J8SbeDYhAMMZGFmKr+g8/5EWlfgD2ivy8Wk1/tHwnUCedfIE2Xy9MQqqXlLfdJZuIm2ZBsRzNoSKDmzeLbWLUwEzV/QDh/GTkcwst5K6P7D5DkG4W5+UHlcYX8MZWF7Z4FyDQXIRELbMi+14dyuc2sGYneXMGE1AMk0N5ciWrMDQEcCMwHnhY6Pl+Xcsb5jkCErX4QlXDuCyBvNxxXWFEhpTX7efX+4owTbpHqPUKxV0Vzb08YpDMwrX7zObC7tCRzF2k4eQNsYW09OR3j/eWcNAXPfD1QHq/s3QA05Bn7Ug6b9iYTN/LAcSyc+qglpmNQ5BEMbE1xo+bCTzgX6BY6Pl/D54R64QSc/xgpK8C2qQpIKJxpQVAdCJcFACfvYkz6DAn/JIFYchtjktWNYwBk1x8h1bBhhNrKA27AGaxX808IyJCdnnZQ4F+gsEt5mLp1nXa87eHo5oPWLZX+EU2W8Ct5m2QWlfavaqlr8LI+VEO3xoRGxyovRrimmRZSLsPstxoWOjbBceKL7BGTiR/NiI2IGj2+rpuJQhNdF/HMQPrp49mBuGSu87Hi+XpVR7mMpoSP0UYRFIZl018p9VfP9czWo3jxYPQukI8YMC6uruSMyAadklr8sVBXelDSPpQuVbZ26B91MCXUx+w7hWO1pJS/+V89tfqHxt0srsVq6BIK58wjGMsWMd0uKRwxCCXMaiXrjSa/XVf1ZkrIfbwZXbdMusxDHxUzHwoUsILyNzZV7gCnzNHYLIag5zNpJko/SDi0IOHUBETd6bt/g9g0m3v1Fe0eHJG1Q+LkOg8dioeDRpWFx0UNL2pwpQWLj6kufw9droQH5y1PAHzhOJNKXm6+W9IScJBvTGEcqIKIZx10Mx0D2t5FAvFgbGs1a5nyd8vLj6ljIwQ/MH2UEnYaxs3PmSsmERaD8AoWAD7bHGX4hyBIx+edjrK7sLsbv7x8NgtAjqSbjn6DTYjOOq3OAEmobKTES7Yew8MxTI5gq2iluxpDuKLjZeuNzlpIxUyhxS0RmzdBNKo/gliYAnTO8yRkyVGQ1tmxPzqeq8wfV3uY3TYyX1Lz9KpQU/QZBRTmNt/L7OO23LW5M/vCYA="))
+
+          edit(main / "application.h", [
+              ('    bool play_popup_on_listening_ = false;',
+               '    bool play_ack_on_listening_ = false;    // wake word: say "Da, em nghe" (local clip) before the microphone opens\n    bool play_popup_on_listening_ = false;'),
+          ])
+          edit(main / "application.cc", [
+              # only the wake-word path without wake-word data sets the flag
+              ('    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)\n    play_popup_on_listening_ = true;\n',
+               '    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)\n    play_popup_on_listening_ = true;\n    play_ack_on_listening_ = true;\n'),
+              # listening state: play the clip first, open the microphone when it has finished
+              ('            // Make sure the audio processor is running\n            if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {\n',
+               """            if (play_ack_on_listening_) {
+                          // "Da, em nghe": play the clip, keep the microphone closed until it has drained (or 1.4 s at the latest)
+                          play_ack_on_listening_ = false;
+                          play_popup_on_listening_ = false;
+                          audio_service_.PlaySound(Lang::Sounds::OGG_DA_EM_NGHE);
+                          pending_listening_start_ = true;
+                          static esp_timer_handle_t s_ack_timer = nullptr;
+                          if (s_ack_timer == nullptr) {
+                              esp_timer_create_args_t targs = {};
+                              targs.callback = [](void*) {
+                                  Application::GetInstance().Schedule([]() { Application::GetInstance().AckTimeout(); });
+                              };
+                              targs.name = "ack_listen";
+                              esp_timer_create(&targs, &s_ack_timer);
+                          }
+                          if (s_ack_timer != nullptr) {
+                              esp_timer_stop(s_ack_timer);
+                              esp_timer_start_once(s_ack_timer, 1400 * 1000);
+                          }
+                          break;
+                      }
+                      // Make sure the audio processor is running
+                      if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
+          """),
+              ('void Application::StartListeningAudio() {\n',
+               """void Application::AckTimeout() {
+              // Safety net of the "Da, em nghe" clip: if the drained event never arrived, open the microphone anyway
+              if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening) {
+                  pending_listening_start_ = false;
+                  StartListeningAudio();
+              }
+          }
+
+          void Application::StartListeningAudio() {
+          """),
+          ])
+          edit(main / "application.h", [
+              ('    ListeningMode GetDefaultListeningMode() const;',
+               '    ListeningMode GetDefaultListeningMode() const;\n    void AckTimeout();'),
+          ])
+
+          # ---- (w)(x) cover: start the song first, fetch the picture ~3 s later, shorter timeout, fewer retries, report why it fails ----
+          edit(main / "mcp_server.cc", [
+              ('bool MusicFetchBinary(const std::string& url, uint8_t* dst, size_t want) {\n    auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);\n    http->SetTimeout(30000);\n',
+               'bool MusicFetchBinary(const std::string& url, uint8_t* dst, size_t want, size_t* got_out = nullptr, int* status_out = nullptr) {\n    auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);\n    http->SetTimeout(8000);   // was 30 s: a stalled transfer is dropped and retried sooner\n'),
+              ('    size_t got = 0;\n    auto status = http->GetStatusCode();\n    if (status && *status == 200) {',
+               '    size_t got = 0;\n    auto status = http->GetStatusCode();\n    if (status_out != nullptr) {\n        *status_out = status ? *status : -1;\n    }\n    if (status && *status == 200) {'),
+              ('    http->Close();\n    return got == want;\n}\n',
+               '    http->Close();\n    if (got_out != nullptr) {\n        *got_out = got;\n    }\n    return got == want;\n}\n'),
+              ('            bool got = false;\n            for (int tr = 0; tr < 30 && !got && s_seq.load() == my_seq; ++tr) {   // the server may need several seconds to prepare the picture\n                got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", tmp,\n                                       music_media::kCoverBytes);\n                if (!got) {\n                    vTaskDelay(pdMS_TO_TICKS(1000));\n                }\n            }\n',
+               """            // let the song start first: the stream, the cover and the status polls no longer fight for the Wi-Fi buffers at the same moment
+                      for (int w = 0; w < 30 && s_seq.load() == my_seq; ++w) {
+                          vTaskDelay(pdMS_TO_TICKS(100));
+                      }
+                      bool got = false;
+                      for (int tr = 0; tr < 8 && !got && s_seq.load() == my_seq; ++tr) {
+                          size_t rx = 0;
+                          int st = 0;
+                          const int64_t t0 = esp_timer_get_time();
+                          got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", tmp,
+                                                 music_media::kCoverBytes, &rx, &st);
+                          const int ms = static_cast<int>((esp_timer_get_time() - t0) / 1000);
+                          if (!got || tr > 0) {   // report every failed attempt (and a success that needed a retry) to the serial log and ~/music.log
+                              ESP_LOGW(TAG, "Cover try %d: %s, status=%d, %u/%u bytes, %d ms, internal free %u, largest %u", tr + 1,
+                                       got ? "ok" : "FAILED", st, static_cast<unsigned>(rx), static_cast<unsigned>(music_media::kCoverBytes), ms,
+                                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                                       static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                              VidLog(MusicServerBase() + "/vchunk", std::string("cover_try=") + std::to_string(tr + 1) + (got ? ",ok" : ",fail") +
+                                     ",st=" + std::to_string(st) + ",rx=" + std::to_string(rx) + ",ms=" + std::to_string(ms) + "," + VidMem());
+                          }
+                          if (!got) {
+                              vTaskDelay(pdMS_TO_TICKS(1500));
+                          }
+                      }
+          """),
+          ])
+          edit(main / "mcp_server.cc", [
+              ('#include <esp_heap_caps.h>\n#include <cstring>\n#include <algorithm>\n',
+               '#include <esp_heap_caps.h>\n#include <esp_timer.h>\n#include <cstring>\n#include <algorithm>\n'),
+          ])
+
+          # ---- (o2) nav_poll: while a song is playing and no route is active, ask the phone only every 30 s ----
+          edit(main / "nav_hub.cc", [
+              ('        int wait_ms = active ? 1000 : (fails > 3 ? 15000 : 6000);   // quiet: every 6 s (was 2 s), 15 s when the phone does not answer\n        if (NetworkUsable(Application::GetInstance().GetDeviceState())) {\n',
+               '        int wait_ms = active ? 1000 : (fails > 3 ? 15000 : 6000);   // quiet: every 6 s (was 2 s), 15 s when the phone does not answer\n        const bool music_quiet = !active && Application::GetInstance().IsMusicBusy();   // music is playing, no route: keep the Wi-Fi free\n        if (music_quiet) {\n            wait_ms = 30000;\n        }\n        if (!music_quiet && NetworkUsable(Application::GetInstance().GetDeviceState())) {\n'),
+          ])
+          print("v54 patches OK")
+
           print("config patched OK")
           PYEOF
 
@@ -9002,5 +9109,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v53-firmware
+          name: echoear-v54-firmware
           path: src/build/merged-binary.bin
